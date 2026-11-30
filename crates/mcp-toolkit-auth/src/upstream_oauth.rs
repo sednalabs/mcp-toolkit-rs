@@ -1203,12 +1203,13 @@ async fn exchange_authorization_code(
     let oauth_client = oauth2_client(client, Some(redirect_uri))?;
     let mut redacted_secrets = token_error_secrets(client);
     redacted_secrets.push(code);
-    oauth_client
+    let token_response = oauth_client
         .exchange_code(AuthorizationCode::new(code.to_string()))
         .set_pkce_verifier(code_verifier)
         .request_async(&http)
         .await
-        .map_err(|error| map_oauth2_token_error(error, &redacted_secrets))
+        .map_err(|error| map_oauth2_token_error(error, &redacted_secrets))?;
+    Ok(token_response)
 }
 
 fn oauth2_client(
@@ -3365,7 +3366,12 @@ mod tests {
         assert_eq!(exchange.expected_nonce.expose_secret(), nonce);
         assert_eq!(exchange.id_token.expose_secret(), "fixture-id");
         assert_eq!(
-            exchange.tokens.access_token.as_ref().expect("access").expose_secret(),
+            exchange
+                .tokens
+                .access_token
+                .as_ref()
+                .expect("access")
+                .expose_secret(),
             "fixture-access"
         );
         let rendered = format!("{exchange:?}");
@@ -3426,7 +3432,9 @@ mod tests {
             .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
             .expect("state");
         assert!(matches!(
-            pending.finish_oidc(Some("fixture-code"), Some(&state), None).await,
+            pending
+                .finish_oidc(Some("fixture-code"), Some(&state), None)
+                .await,
             Err(UpstreamOAuthError::MissingIdentityToken)
         ));
     }
