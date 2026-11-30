@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{upstream_oauth::SecretString, AuthError};
 
+pub mod endpoints;
+
 /// Trusted access-token validation used by the common resource authenticator.
 pub trait LocalTokenVerifier: Send + Sync + fmt::Debug {
     /// Resolve a currently valid opaque access token to verified claims.
