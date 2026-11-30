@@ -2,7 +2,7 @@
 //!
 //! Mount behind the application's HTTPS transport admission and rate limits.
 //! Authorization admission delegates login preparation to a trusted adapter.
-//! Consent, callback verification, discovery, provider revocation and distributed
+//! Consent, callback verification, provider revocation and distributed
 //! custody remain application responsibilities.
 
 use std::{
@@ -75,6 +75,80 @@ pub fn token_router<C: Send + Sync + 'static>(store: Arc<NativeOAuthStore<C>>) -
         .route("/oauth/revoke", post(revoke::<C>))
         .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
         .with_state(store)
+}
+
+/// Construct RFC 8414 and RFC 9728 discovery for the static public-client
+/// native OAuth routes. Metadata is derived from immutable store configuration,
+/// never from Host or forwarded headers.
+///
+/// # Errors
+/// Rejects non-root issuers, cross-origin resources, query-bearing URLs and
+/// resource paths that cannot be mounted as literal Axum routes.
+/// # Security
+/// Mount only alongside the complete verified login/consent callback, token
+/// and revocation routes. This advertises neither dynamic registration nor
+/// upstream provider revocation. All advertised URLs must be externally reachable.
+pub fn discovery_router<C>(store: &NativeOAuthStore<C>) -> Result<Router, NativeOAuthError> {
+    let issuer = reqwest::Url::parse(&store.config.issuer)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let resource = reqwest::Url::parse(&store.config.resource)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    if issuer.path() != "/"
+        || issuer.query().is_some()
+        || resource.query().is_some()
+        || issuer.origin() != resource.origin()
+        || !resource.path().bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~')
+        })
+        || resource.path().contains("//")
+    {
+        return Err(NativeOAuthError::InvalidConfiguration);
+    }
+    let endpoint = |path| {
+        issuer
+            .join(path)
+            .map(|url| url.to_string())
+            .map_err(|_| NativeOAuthError::InvalidConfiguration)
+    };
+    let scopes: BTreeSet<_> = store
+        .config
+        .clients
+        .iter()
+        .flat_map(|client| client.scopes.iter().cloned())
+        .collect();
+    let authorization_metadata = json!({
+        "issuer": store.config.issuer,
+        "authorization_endpoint": endpoint("/oauth/authorize")?,
+        "token_endpoint": endpoint("/oauth/token")?,
+        "revocation_endpoint": endpoint("/oauth/revoke")?,
+        "response_types_supported": ["code"],
+        "response_modes_supported": ["query"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "revocation_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": scopes,
+    });
+    let resource_metadata = json!({
+        "resource": store.config.resource,
+        "authorization_servers": [store.config.issuer],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": scopes,
+    });
+    let resource_path = if resource.path() == "/" {
+        "/.well-known/oauth-protected-resource".to_owned()
+    } else {
+        format!("/.well-known/oauth-protected-resource{}", resource.path())
+    };
+    Ok(Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || async move { reply(StatusCode::OK, authorization_metadata) }),
+        )
+        .route(
+            &resource_path,
+            get(move || async move { reply(StatusCode::OK, resource_metadata) }),
+        ))
 }
 
 /// Trusted provider login integration. The application must bind the pending
@@ -432,6 +506,76 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn discovery_advertises_only_configured_native_capabilities() {
+        let store = fixture();
+        let router = discovery_router(&store).unwrap();
+        for (path, expected) in [
+            (
+                "/.well-known/oauth-authorization-server",
+                json!({
+                    "issuer": "https://mcp.example",
+                    "authorization_endpoint": "https://mcp.example/oauth/authorize",
+                    "token_endpoint": "https://mcp.example/oauth/token",
+                    "revocation_endpoint": "https://mcp.example/oauth/revoke",
+                    "response_types_supported": ["code"],
+                    "response_modes_supported": ["query"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "revocation_endpoint_auth_methods_supported": ["none"],
+                    "scopes_supported": ["read"],
+                }),
+            ),
+            (
+                "/.well-known/oauth-protected-resource/mcp",
+                json!({
+                    "resource": RESOURCE,
+                    "authorization_servers": ["https://mcp.example"],
+                    "bearer_methods_supported": ["header"],
+                    "scopes_supported": ["read"],
+                }),
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "untrusted.example")
+                        .header("x-forwarded-host", "untrusted.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), MAX_FORM_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn discovery_rejects_unsupported_mount_configurations() {
+        for (issuer, resource) in [
+            ("https://mcp.example/issuer", RESOURCE),
+            ("https://mcp.example?query=x", RESOURCE),
+            ("https://mcp.example", "https://other.example/mcp"),
+            ("https://mcp.example", "https://mcp.example/mcp?query=x"),
+            ("https://mcp.example", "https://mcp.example/{tenant}"),
+            ("https://mcp.example", "https://mcp.example//mcp"),
+        ] {
+            let mut store = Arc::try_unwrap(fixture()).unwrap();
+            store.config.issuer = issuer.into();
+            store.config.resource = resource.into();
+            assert!(matches!(
+                discovery_router(&store),
+                Err(NativeOAuthError::InvalidConfiguration)
+            ));
+        }
     }
 
     struct FixtureLogin {
