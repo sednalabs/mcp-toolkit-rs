@@ -139,7 +139,9 @@ fn form(headers: &HeaderMap, uri: &Uri) -> Option<UniqueForm> {
     {
         return None;
     }
-    Query::<UniqueForm>::try_from_uri(uri).ok().map(|Query(form)| form)
+    Query::<UniqueForm>::try_from_uri(uri)
+        .ok()
+        .map(|Query(form)| form)
 }
 
 fn redirect(location: HeaderValue, cookie: HeaderValue) -> Response {
@@ -173,7 +175,10 @@ fn requested_scopes<C>(
     store: &NativeOAuthStore<C>,
     transaction: &str,
 ) -> Result<BTreeSet<String>, NativeOAuthError> {
-    let mut state = store.state.lock().map_err(|_| NativeOAuthError::Unavailable)?;
+    let mut state = store
+        .state
+        .lock()
+        .map_err(|_| NativeOAuthError::Unavailable)?;
     state.prune(std::time::Instant::now());
     state
         .pending
@@ -187,7 +192,10 @@ async fn authorize<C: Send + Sync + 'static>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Response {
-    let Some(request) = form(&headers, &uri).as_ref().and_then(authorization_request) else {
+    let Some(request) = form(&headers, &uri)
+        .as_ref()
+        .and_then(authorization_request)
+    else {
         return invalid_request();
     };
     let client_id = request.client_id.clone();
@@ -236,8 +244,15 @@ async fn callback<C: Send + Sync + 'static>(
         return invalid_request();
     };
     const FIELDS: &[&str] = &[
-        "state", "code", "error", "error_description", "error_uri", "scope", "authuser",
-        "prompt", "iss",
+        "state",
+        "code",
+        "error",
+        "error_description",
+        "error_uri",
+        "scope",
+        "authuser",
+        "prompt",
+        "iss",
     ];
     let code = form_value(&form, "code");
     let error = form_value(&form, "error");
@@ -248,16 +263,18 @@ async fn callback<C: Send + Sync + 'static>(
         || code.is_some() == error.is_some()
         || (form.0.contains_key("code") && code.is_none())
         || (form.0.contains_key("error") && error.is_none())
-        || form.0.get("iss").is_some_and(|issuer| issuer != &state.provider_issuer)
+        || form
+            .0
+            .get("iss")
+            .is_some_and(|issuer| issuer != &state.provider_issuer)
     {
         return invalid_request();
     }
-    let Ok((bound, clear)) = state.pending.consume_browser_cookie(
-        provider_state,
-        &headers,
-        FLOW,
-        &state.callback,
-    ) else {
+    let Ok((bound, clear)) =
+        state
+            .pending
+            .consume_browser_cookie(provider_state, &headers, FLOW, &state.callback)
+    else {
         return invalid_request();
     };
     let (scope, pending) = bound.into_parts();
@@ -283,7 +300,9 @@ async fn callback<C: Send + Sync + 'static>(
         Err(error) => {
             cancel(&state.native, transaction.expose_secret());
             let mut response = store_error(error);
-            response.headers_mut().insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            response
+                .headers_mut()
+                .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
             response.headers_mut().append(SET_COOKIE, clear);
             response
         }
@@ -352,7 +371,10 @@ mod tests {
             self.verifies.fetch_add(1, Ordering::SeqCst);
             assert_eq!(tokens.scope.as_deref(), Some("provider.read"));
             assert_eq!(
-                tokens.access_token.as_ref().map(SecretString::expose_secret),
+                tokens
+                    .access_token
+                    .as_ref()
+                    .map(SecretString::expose_secret),
                 Some("offline-fixture-token")
             );
             if !self.consent {
@@ -473,7 +495,9 @@ mod tests {
                 listener.local_addr().expect("bound address")
             );
             let server = tokio::spawn(async move {
-                axum::serve(listener, provider).await.expect("fixture server");
+                axum::serve(listener, provider)
+                    .await
+                    .expect("fixture server");
             });
             let (native, pending) = fixture();
             let login = Arc::new(FixtureLogin {
@@ -518,12 +542,17 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             let response = send(&router, &callback, Some(&cookie)).await;
-            assert!(response.headers()[SET_COOKIE].to_str().expect("clear").contains("Max-Age=0"));
+            assert!(response.headers()[SET_COOKIE]
+                .to_str()
+                .expect("clear")
+                .contains("Max-Age=0"));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(login.verifies.load(Ordering::SeqCst), 1);
             if consent {
                 assert_eq!(response.status(), StatusCode::SEE_OTHER);
-                let location = response.headers()[LOCATION].to_str().expect("local redirect");
+                let location = response.headers()[LOCATION]
+                    .to_str()
+                    .expect("local redirect");
                 assert!(!location.contains("offline-fixture-token"));
                 let url = Url::parse(location).expect("redirect");
                 let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
@@ -550,7 +579,10 @@ mod tests {
             );
             let response = send(&router, &denied, Some(&other_cookie)).await;
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(response.headers()[SET_COOKIE].to_str().expect("clear").contains("Max-Age=0"));
+            assert!(response.headers()[SET_COOKIE]
+                .to_str()
+                .expect("clear")
+                .contains("Max-Age=0"));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(login.verifies.load(Ordering::SeqCst), 1);
             assert!(native.state.lock().expect("state").pending.is_empty());
