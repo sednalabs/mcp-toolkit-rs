@@ -1,26 +1,37 @@
-//! Bounded public-client token and local revocation HTTP routes.
+//! Bounded public-client authorization, token and local revocation HTTP routes.
 //!
 //! Mount behind the application's HTTPS transport admission and rate limits.
-//! These routes do not implement upstream login, consent, callback, discovery,
-//! provider revocation, or distributed custody.
+//! Authorization admission delegates login preparation to a trusted adapter.
+//! Consent, callback verification, discovery, provider revocation and distributed
+//! custody remain application responsibilities.
 
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 use axum::{
-    extract::{rejection::FormRejection, DefaultBodyLimit, State},
+    extract::{rejection::FormRejection, DefaultBodyLimit, Query, State},
     http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA, PROXY_AUTHORIZATION},
-        HeaderMap, StatusCode,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, PROXY_AUTHORIZATION, REFERRER_POLICY,
+        },
+        HeaderMap, HeaderValue, StatusCode, Uri,
     },
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Form, Json, Router,
 };
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
-use super::{valid_scope, NativeOAuthError, NativeOAuthStore, NativeTokenResponse};
+use super::{
+    digest, valid_scope, valid_url, NativeAuthorizationRequest, NativeOAuthError, NativeOAuthStore,
+    NativeTokenResponse,
+};
+use crate::upstream_oauth::SecretString;
 
 const MAX_FORM_BYTES: usize = 8192;
 
@@ -64,6 +75,148 @@ pub fn token_router<C: Send + Sync + 'static>(store: Arc<NativeOAuthStore<C>>) -
         .route("/oauth/revoke", post(revoke::<C>))
         .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
         .with_state(store)
+}
+
+/// Trusted provider login integration. The application must bind the pending
+/// transaction to its upstream PKCE state and browser session, and verify the
+/// provider identity and actual consent before completing the local grant.
+#[async_trait::async_trait]
+pub trait NativeLoginStarter: Send + Sync {
+    /// Start login for validated client and scope parameters.
+    ///
+    /// # Errors
+    /// Return an error if upstream state cannot be securely prepared.
+    /// # Security
+    /// Keep the transaction secret in server-side custody. Return only the
+    /// upstream browser authorization URL; never put the transaction into it.
+    async fn start(
+        &self,
+        transaction: SecretString,
+        client_id: String,
+        scopes: BTreeSet<String>,
+    ) -> Result<SecretString, NativeOAuthError>;
+}
+
+/// Construct authorization admission with a trusted upstream login adapter.
+///
+/// # Errors
+/// Rejects invalid or insecure configured provider authorization URLs.
+/// # Security
+/// Mount only behind HTTPS admission and rate limits. The adapter must bind
+/// browser state and verify identity and consent; this route issues no code
+/// or tokens. Only the configured provider origin and path may be redirected to.
+pub fn authorization_router<C: Send + Sync + 'static>(
+    store: Arc<NativeOAuthStore<C>>,
+    starter: Arc<dyn NativeLoginStarter>,
+    provider_endpoint: &str,
+) -> Result<Router, NativeOAuthError> {
+    if !valid_url(provider_endpoint, false) {
+        return Err(NativeOAuthError::InvalidConfiguration);
+    }
+    let endpoint = reqwest::Url::parse(provider_endpoint)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    Ok(Router::new()
+        .route(
+            "/oauth/authorize",
+            get(authorize::<C>).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .with_state((store, starter, endpoint)))
+}
+
+fn authorization_request(form: &UniqueForm) -> Option<NativeAuthorizationRequest> {
+    const FIELDS: &[&str] = &[
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "resource",
+        "state",
+        "scope",
+        "code_challenge",
+        "code_challenge_method",
+    ];
+    if form.0.keys().any(|key| !FIELDS.contains(&key.as_str()))
+        || form_value(form, "response_type") != Some("code")
+        || form_value(form, "code_challenge_method") != Some("S256")
+    {
+        return None;
+    }
+    let scope = form_value(form, "scope")?;
+    if !scope.split(' ').all(valid_scope) {
+        return None;
+    }
+    Some(NativeAuthorizationRequest {
+        client_id: form_value(form, "client_id")?.to_owned(),
+        redirect_uri: form_value(form, "redirect_uri")?.to_owned(),
+        resource: form_value(form, "resource")?.to_owned(),
+        state: form_value(form, "state")?.to_owned(),
+        scopes: scope.split(' ').map(str::to_owned).collect(),
+        s256_challenge: form_value(form, "code_challenge")?.to_owned(),
+    })
+}
+
+type AuthorizationState<C> = (
+    Arc<NativeOAuthStore<C>>,
+    Arc<dyn NativeLoginStarter>,
+    reqwest::Url,
+);
+
+async fn authorize<C: Send + Sync + 'static>(
+    State((store, starter, endpoint)): State<AuthorizationState<C>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if uri.query().is_none_or(|query| query.len() > MAX_FORM_BYTES)
+        || headers.contains_key(AUTHORIZATION)
+        || headers.contains_key(PROXY_AUTHORIZATION)
+    {
+        return invalid_request();
+    }
+    let Ok(Query(form)) = Query::<UniqueForm>::try_from_uri(&uri) else {
+        return invalid_request();
+    };
+    let Some(request) = authorization_request(&form) else {
+        return invalid_request();
+    };
+    let client_id = request.client_id.clone();
+    let scopes = request.scopes.clone();
+    let transaction = match store.begin(request) {
+        Ok(transaction) => transaction,
+        Err(err) => return store_error(err),
+    };
+    let result = starter.start(transaction.clone(), client_id, scopes).await;
+    if let Ok(url) = result {
+        let raw = url.expose_secret();
+        let location = valid_url(raw, false)
+            .then(|| reqwest::Url::parse(raw).ok())
+            .flatten()
+            .filter(|url| {
+                url.origin() == endpoint.origin()
+                    && url.path() == endpoint.path()
+                    && !raw.contains(transaction.expose_secret())
+                    && !url.query_pairs().any(|(key, value)| {
+                        key.contains(transaction.expose_secret())
+                            || value.contains(transaction.expose_secret())
+                    })
+            })
+            .and_then(|url| HeaderValue::from_str(url.as_str()).ok());
+        if let Some(location) = location {
+            return (
+                StatusCode::SEE_OTHER,
+                [
+                    (LOCATION, location),
+                    (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (PRAGMA, HeaderValue::from_static("no-cache")),
+                    (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+                ],
+            )
+                .into_response();
+        }
+    }
+    // Do not retain a local pending authorization when upstream login failed.
+    if let Ok(mut state) = store.state.lock() {
+        let _ = state.pending.remove(&digest(transaction.expose_secret()));
+    }
+    error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
 }
 
 fn reply(status: StatusCode, body: Value) -> Response {
@@ -220,15 +373,12 @@ async fn revoke<C: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_oauth::{
-        digest, NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits,
-        NativePublicClient,
-    };
+    use crate::native_oauth::{NativeOAuthConfig, NativeOAuthLimits, NativePublicClient};
     use axum::{
         body::{to_bytes, Body},
         http::{header::CONTENT_TYPE, Request},
     };
-    use std::{collections::BTreeSet, time::Duration};
+    use std::time::Duration;
     use tower::ServiceExt;
 
     const RESOURCE: &str = "https://mcp.example/mcp";
@@ -282,6 +432,116 @@ mod tests {
             .await
             .unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    struct FixtureLogin {
+        calls: std::sync::atomic::AtomicUsize,
+        url: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeLoginStarter for FixtureLogin {
+        async fn start(
+            &self,
+            _transaction: SecretString,
+            client_id: String,
+            scopes: BTreeSet<String>,
+        ) -> Result<SecretString, NativeOAuthError> {
+            assert_eq!(client_id, "fixture");
+            assert_eq!(scopes, BTreeSet::from(["read".into()]));
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(SecretString::new(self.url))
+        }
+    }
+
+    fn authorization_query() -> String {
+        form(&[
+            ("response_type", "code"),
+            ("client_id", "fixture"),
+            ("resource", RESOURCE),
+            ("redirect_uri", REDIRECT),
+            ("state", "fixture-state"),
+            ("scope", "read"),
+            ("code_challenge", &digest(VERIFIER)),
+            ("code_challenge_method", "S256"),
+        ])
+    }
+
+    async fn send_authorize(router: &Router, query: &str) -> Response {
+        router
+            .clone()
+            .oneshot(
+                Request::get(format!("/oauth/authorize?{query}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn authorization_admission_rejects_invalid_client_parameters_before_login() {
+        use std::sync::atomic::Ordering;
+
+        let store = fixture();
+        let starter = Arc::new(FixtureLogin {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            url: "https://provider.example/login?state=upstream-fixture&hint=café",
+        });
+        let router = authorization_router(
+            store.clone(),
+            starter.clone(),
+            "https://provider.example/login",
+        )
+        .unwrap();
+        let query = authorization_query();
+        for invalid in [
+            format!("{query}&client_id=fixture"),
+            format!("{query}&request_uri=https://other.example"),
+            query.replace("S256", "plain"),
+            query.replace("scope=read", "scope=write"),
+            query.replace("client_id=fixture", "client_id=other"),
+            format!("{query}&oversized={}", "x".repeat(MAX_FORM_BYTES)),
+        ] {
+            let response = send_authorize(&router, &invalid).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(LOCATION));
+        }
+        assert_eq!(starter.calls.load(Ordering::SeqCst), 0);
+        let response = send_authorize(&router, &query).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[LOCATION],
+            "https://provider.example/login?state=upstream-fixture&hint=caf%C3%A9"
+        );
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[REFERRER_POLICY], "no-referrer");
+        assert_eq!(starter.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.state.lock().unwrap().pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn authorization_admission_discards_pending_on_untrusted_redirect() {
+        use std::sync::atomic::Ordering;
+
+        let store = fixture();
+        let starter = Arc::new(FixtureLogin {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            url: "https://other.example/login?state=fixture",
+        });
+        let router = authorization_router(
+            store.clone(),
+            starter.clone(),
+            "https://provider.example/login",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            let response = send_authorize(&router, &authorization_query()).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(!response.headers().contains_key(LOCATION));
+        }
+        assert_eq!(starter.calls.load(Ordering::SeqCst), 3);
+        assert!(store.state.lock().unwrap().pending.is_empty());
     }
 
     #[tokio::test]
