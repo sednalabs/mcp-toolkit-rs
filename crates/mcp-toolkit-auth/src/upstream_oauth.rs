@@ -138,6 +138,12 @@ pub enum UpstreamOAuthError {
     MissingAccessToken,
     #[error("OAuth response did not include a refresh token")]
     MissingRefreshToken,
+    #[error("OIDC authorization requires an explicit openid scope and unique protocol parameters")]
+    InvalidOidcAuthorization,
+    #[error("OIDC authorization must use the identity-token exchange path")]
+    OidcExchangeRequired,
+    #[error("OIDC token response did not include an identity token")]
+    MissingIdentityToken,
     #[error("OAuth grant is missing requested scopes: {0:?}")]
     MissingRequestedScopes(Vec<String>),
     #[error("OAuth loopback callback timed out")]
@@ -1061,11 +1067,39 @@ fn non_empty_secret(value: Option<String>) -> Option<SecretString> {
         .map(SecretString::new)
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct UpstreamOAuth2ExtraTokenFields {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token_expires_in: Option<u64>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id_token: Option<String>,
+}
+
+impl fmt::Debug for UpstreamOAuth2ExtraTokenFields {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamOAuth2ExtraTokenFields")
+            .field("refresh_token_expires_in", &self.refresh_token_expires_in)
+            .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// A code exchange containing an **unverified** OIDC identity token and its
+/// original transaction nonce. Neither establishes identity until verified.
+///
+/// Keep this value request-local. Verify the signature, issuer, audience,
+/// expiry, nonce and applicable access-token binding before releasing the
+/// associated OAuth credentials to an application.
+#[derive(Debug)]
+pub struct UnverifiedOidcExchange {
+    /// Provider access and refresh credentials from this exact exchange.
+    pub tokens: OAuthTokenSet,
+    /// Compact identity token, not yet cryptographically verified.
+    pub id_token: SecretString,
+    /// Expected nonce generated for the original authorization request.
+    pub expected_nonce: SecretString,
 }
 
 impl ExtraTokenFields for UpstreamOAuth2ExtraTokenFields {}
@@ -1164,18 +1198,17 @@ async fn exchange_authorization_code(
     code: &str,
     code_verifier: PkceCodeVerifier,
     redirect_uri: &str,
-) -> Result<OAuthTokenSet, UpstreamOAuthError> {
+) -> Result<UpstreamOAuth2TokenResponse, UpstreamOAuthError> {
     let http = token_http_client(DEFAULT_TOKEN_REQUEST_TIMEOUT)?;
     let oauth_client = oauth2_client(client, Some(redirect_uri))?;
     let mut redacted_secrets = token_error_secrets(client);
     redacted_secrets.push(code);
-    let token_response = oauth_client
+    oauth_client
         .exchange_code(AuthorizationCode::new(code.to_string()))
         .set_pkce_verifier(code_verifier)
         .request_async(&http)
         .await
-        .map_err(|error| map_oauth2_token_error(error, &redacted_secrets))?;
-    Ok(oauth2_token_response_into_token_set(token_response))
+        .map_err(|error| map_oauth2_token_error(error, &redacted_secrets))
 }
 
 fn oauth2_client(
@@ -1330,6 +1363,7 @@ fn redact_oauth_text_with_secrets(input: &str, secrets: &[&str]) -> String {
             if lower.contains("access_token")
                 || lower.contains("refresh_token")
                 || lower.contains("client_secret")
+                || lower.contains("id_token")
                 || lower.starts_with("ya29.")
             {
                 "<redacted>"
@@ -2067,6 +2101,7 @@ pub struct PendingOAuthAuthorization {
     redirect_uri: String,
     authorization_url: String,
     expires_at: Instant,
+    oidc_nonce: Option<SecretString>,
 }
 
 impl fmt::Debug for PendingOAuthAuthorization {
@@ -2133,6 +2168,49 @@ impl PendingOAuthAuthorization {
         state: Option<&str>,
         error: Option<&str>,
     ) -> Result<OAuthTokenSet, UpstreamOAuthError> {
+        if self.oidc_nonce.is_some() {
+            return Err(UpstreamOAuthError::OidcExchangeRequired);
+        }
+        self.finish_response(code, state, error)
+            .await
+            .map(oauth2_token_response_into_token_set)
+    }
+
+    /// Exchange a prepared OIDC transaction, retaining its nonce and ID token.
+    ///
+    /// # Errors
+    /// Rejects non-OIDC transactions, expired or mismatched callbacks,
+    /// failed exchanges and missing or empty identity tokens.
+    ///
+    /// # Security
+    /// Consumes the same single-use PKCE transaction as `finish`.
+    /// The result is explicitly unverified; never use it as an identity.
+    pub async fn finish_oidc(
+        self,
+        code: Option<&str>,
+        state: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<UnverifiedOidcExchange, UpstreamOAuthError> {
+        let expected_nonce = self
+            .oidc_nonce
+            .clone()
+            .ok_or(UpstreamOAuthError::InvalidOidcAuthorization)?;
+        let response = self.finish_response(code, state, error).await?;
+        let id_token = non_empty_secret(response.extra_fields().id_token.clone())
+            .ok_or(UpstreamOAuthError::MissingIdentityToken)?;
+        Ok(UnverifiedOidcExchange {
+            tokens: oauth2_token_response_into_token_set(response),
+            id_token,
+            expected_nonce,
+        })
+    }
+
+    async fn finish_response(
+        self,
+        code: Option<&str>,
+        state: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<UpstreamOAuth2TokenResponse, UpstreamOAuthError> {
         if self.is_expired() {
             return Err(UpstreamOAuthError::AuthorizationExpired);
         }
@@ -2203,7 +2281,43 @@ pub fn prepare_authorization(
         redirect_uri: options.redirect_uri,
         authorization_url: authorization_url.to_string(),
         expires_at,
+        oidc_nonce: None,
     })
+}
+
+/// Prepare an OIDC code transaction with an independently generated nonce.
+///
+/// # Errors
+/// Rejects missing explicit openid scope, duplicate authorization parameters
+/// and invalid provider configuration.
+///
+/// # Security
+/// Does not add scopes implicitly. The nonce is retained in the same bounded
+/// single-use transaction as PKCE and state; complete with `finish_oidc`.
+pub fn prepare_oidc_authorization(
+    client: OAuthClientConfig,
+    scopes: Vec<String>,
+    mut options: OAuthAuthorizationOptions,
+) -> Result<PendingOAuthAuthorization, UpstreamOAuthError> {
+    if !scopes.iter().any(|scope| scope == "openid") {
+        return Err(UpstreamOAuthError::InvalidOidcAuthorization);
+    }
+    let nonce = SecretString::new(CsrfToken::new_random().secret().to_owned());
+    options
+        .extra_authorization_params
+        .push(("nonce".to_owned(), nonce.expose_secret().to_owned()));
+    let mut pending = prepare_authorization(client, scopes, options)?;
+    let url = Url::parse(pending.authorization_url())
+        .map_err(|_| UpstreamOAuthError::InvalidOidcAuthorization)?;
+    let mut keys = std::collections::BTreeSet::new();
+    if url
+        .query_pairs()
+        .any(|(key, _)| !keys.insert(key.into_owned()))
+    {
+        return Err(UpstreamOAuthError::InvalidOidcAuthorization);
+    }
+    pending.oidc_nonce = Some(nonce);
+    Ok(pending)
 }
 
 /// Options for a loopback browser authorization.
@@ -3206,6 +3320,115 @@ mod tests {
         let debug = format!("{pending:?}");
         assert!(!debug.contains(state.as_ref()));
         assert!(!debug.contains(pending.authorization_url()));
+    }
+
+    #[tokio::test]
+    async fn oidc_exchange_retains_nonce_and_identity_token_without_downgrade() {
+        let (endpoint, requests) = spawn_token_endpoint_with_body(
+            r#"{"access_token":"fixture-access","token_type":"Bearer","id_token":"fixture-id"}"#
+                .to_owned(),
+            1,
+        );
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "client-id",
+            None,
+            "https://provider.example/authorize",
+            endpoint,
+        )
+        .expect("client");
+        let prepare = || {
+            prepare_oidc_authorization(
+                client.clone(),
+                vec!["openid".to_owned(), "resource.read".to_owned()],
+                OAuthAuthorizationOptions::new("https://mcp.example/oauth/callback"),
+            )
+            .expect("prepare OIDC")
+        };
+        let pending = prepare();
+        let url = Url::parse(pending.authorization_url()).expect("authorization URL");
+        let fields: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+        let nonce = fields["nonce"].as_ref();
+        let state = fields["state"].as_ref();
+        assert_ne!(nonce, state);
+        let other = prepare();
+        assert!(!other.authorization_url().contains(nonce));
+        assert!(!format!("{pending:?}").contains(nonce));
+        assert!(matches!(
+            other.finish(Some("fixture-code"), Some(state), None).await,
+            Err(UpstreamOAuthError::OidcExchangeRequired)
+        ));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let exchange = pending
+            .finish_oidc(Some("fixture-code"), Some(state), None)
+            .await
+            .expect("unverified exchange");
+        assert_eq!(exchange.expected_nonce.expose_secret(), nonce);
+        assert_eq!(exchange.id_token.expose_secret(), "fixture-id");
+        assert_eq!(
+            exchange.tokens.access_token.as_ref().expect("access").expose_secret(),
+            "fixture-access"
+        );
+        let rendered = format!("{exchange:?}");
+        assert!(!rendered.contains(nonce));
+        assert!(!rendered.contains("fixture-id"));
+        assert!(!rendered.contains("fixture-access"));
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn oidc_requires_explicit_scope_and_rejects_duplicate_protocol_fields() {
+        let client = OAuthClientConfig::new(
+            "client-id",
+            None,
+            "https://provider.example/authorize",
+            "https://provider.example/token",
+        )
+        .expect("client");
+        let options = || OAuthAuthorizationOptions::new("https://mcp.example/oauth/callback");
+        assert!(matches!(
+            prepare_oidc_authorization(client.clone(), vec!["read".to_owned()], options()),
+            Err(UpstreamOAuthError::InvalidOidcAuthorization)
+        ));
+        for key in ["nonce", "state", "redirect_uri", "scope", "code_challenge"] {
+            assert!(matches!(
+                prepare_oidc_authorization(
+                    client.clone(),
+                    vec!["openid".to_owned()],
+                    options().with_extra_authorization_param(key, "untrusted"),
+                ),
+                Err(UpstreamOAuthError::InvalidOidcAuthorization)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_exchange_rejects_missing_identity_token() {
+        let (endpoint, _) = spawn_token_endpoint_with_body(
+            r#"{"access_token":"fixture-access","token_type":"Bearer"}"#.to_owned(),
+            1,
+        );
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "client-id",
+            None,
+            "https://provider.example/authorize",
+            endpoint,
+        )
+        .expect("client");
+        let pending = prepare_oidc_authorization(
+            client,
+            vec!["openid".to_owned()],
+            OAuthAuthorizationOptions::new("https://mcp.example/oauth/callback"),
+        )
+        .expect("prepare OIDC");
+        let url = Url::parse(pending.authorization_url()).expect("authorization URL");
+        let state = url
+            .query_pairs()
+            .find_map(|(key, value)| (key == "state").then(|| value.into_owned()))
+            .expect("state");
+        assert!(matches!(
+            pending.finish_oidc(Some("fixture-code"), Some(&state), None).await,
+            Err(UpstreamOAuthError::MissingIdentityToken)
+        ));
     }
 
     #[tokio::test]
