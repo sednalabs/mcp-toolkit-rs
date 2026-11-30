@@ -12,6 +12,7 @@ use crate::upstream_oauth::{
     pending_store::{PendingOAuthScope, PendingOAuthStore},
     OAuthTokenSet, PendingOAuthAuthorization,
 };
+use crate::{OidcIdentityVerifier, VerifiedOidcExchange};
 use axum::{
     extract::{Query, State},
     http::{
@@ -73,10 +74,57 @@ pub trait NativeBrowserLogin<C>: Send + Sync {
     ) -> Result<VerifiedBrowserLogin<C>, NativeOAuthError>;
 }
 
+/// Consent and credential custody for an already verified OIDC identity.
+/// The subject is supplied by the cryptographic verifier, not this adapter.
+pub struct ApprovedOidcLogin<C> {
+    pub approved_scopes: BTreeSet<String>,
+    pub credentials: Arc<C>,
+}
+
+/// Trusted application boundary for OIDC preparation and downstream consent.
+#[async_trait::async_trait]
+pub trait NativeOidcBrowserLogin<C>: Send + Sync {
+    /// Prepare a nonce-bound upstream OIDC transaction for this client.
+    /// # Errors
+    /// Rejects requests that cannot be mapped to authorized provider scopes.
+    /// # Security
+    /// Use trusted provider configuration and explicit scopes. Keep the local
+    /// transaction secret in server-side custody.
+    fn prepare(
+        &self,
+        transaction: &SecretString,
+        client_id: &str,
+        requested_scopes: &BTreeSet<String>,
+    ) -> Result<PendingOAuthAuthorization, NativeOAuthError>;
+
+    /// Admit only explicitly approved downstream authority for a verified identity.
+    /// # Errors
+    /// Rejects missing consent, incorrect provider scopes or invalid credentials.
+    /// # Security
+    /// Bind actual consent to this transaction, client, identity and requested
+    /// scopes. Provider login or provider consent alone is not downstream consent.
+    /// Keep upstream tokens separate from local MCP credentials.
+    async fn consent(
+        &self,
+        transaction: &SecretString,
+        client_id: &str,
+        requested_scopes: &BTreeSet<String>,
+        exchange: VerifiedOidcExchange,
+    ) -> Result<ApprovedOidcLogin<C>, NativeOAuthError>;
+}
+
+enum LoginMode<C> {
+    Provider(Arc<dyn NativeBrowserLogin<C>>),
+    Oidc {
+        login: Arc<dyn NativeOidcBrowserLogin<C>>,
+        verifier: Arc<OidcIdentityVerifier>,
+    },
+}
+
 struct BrowserState<C> {
     native: Arc<NativeOAuthStore<C>>,
     pending: Arc<PendingOAuthStore>,
-    login: Arc<dyn NativeBrowserLogin<C>>,
+    login: LoginMode<C>,
     provider: Url,
     provider_issuer: String,
     callback: String,
@@ -95,6 +143,53 @@ pub fn browser_router<C: Send + Sync + 'static>(
     native: Arc<NativeOAuthStore<C>>,
     pending: Arc<PendingOAuthStore>,
     login: Arc<dyn NativeBrowserLogin<C>>,
+    provider_endpoint: &str,
+    provider_issuer: &str,
+) -> Result<Router, NativeOAuthError> {
+    browser_router_inner(
+        native,
+        pending,
+        LoginMode::Provider(login),
+        provider_endpoint,
+        provider_issuer,
+    )
+}
+
+/// Construct browser routes with mandatory cryptographic OIDC verification.
+/// # Errors
+/// Rejects invalid browser, issuer, client or trusted JWKS configuration.
+/// # Security
+/// Dedicate both stores to this router and its single pinned upstream issuer.
+/// Only the verified subject can become the local subject; explicit application
+/// consent is still required before any local code is issued. An ordinary OAuth
+/// exchange cannot substitute for OIDC. Mount only behind HTTPS and rate limits.
+pub fn oidc_browser_router<C: Send + Sync + 'static>(
+    native: Arc<NativeOAuthStore<C>>,
+    pending: Arc<PendingOAuthStore>,
+    login: Arc<dyn NativeOidcBrowserLogin<C>>,
+    provider_endpoint: &str,
+    provider_issuer: &str,
+    provider_client_id: &str,
+    jwks_uri: &str,
+) -> Result<Router, NativeOAuthError> {
+    let verifier = OidcIdentityVerifier::new(provider_issuer, provider_client_id, jwks_uri)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    browser_router_inner(
+        native,
+        pending,
+        LoginMode::Oidc {
+            login,
+            verifier: Arc::new(verifier),
+        },
+        provider_endpoint,
+        provider_issuer,
+    )
+}
+
+fn browser_router_inner<C: Send + Sync + 'static>(
+    native: Arc<NativeOAuthStore<C>>,
+    pending: Arc<PendingOAuthStore>,
+    login: LoginMode<C>,
     provider_endpoint: &str,
     provider_issuer: &str,
 ) -> Result<Router, NativeOAuthError> {
@@ -171,10 +266,10 @@ fn cancel<C>(store: &NativeOAuthStore<C>, transaction: &str) {
     }
 }
 
-fn requested_scopes<C>(
+fn requested_authority<C>(
     store: &NativeOAuthStore<C>,
     transaction: &str,
-) -> Result<BTreeSet<String>, NativeOAuthError> {
+) -> Result<(String, BTreeSet<String>), NativeOAuthError> {
     let mut state = store
         .state
         .lock()
@@ -183,7 +278,12 @@ fn requested_scopes<C>(
     state
         .pending
         .get(&digest(transaction))
-        .map(|pending| pending.request.scopes.clone())
+        .map(|pending| {
+            (
+                pending.request.client_id.clone(),
+                pending.request.scopes.clone(),
+            )
+        })
         .ok_or(NativeOAuthError::InvalidGrant)
 }
 
@@ -204,7 +304,10 @@ async fn authorize<C: Send + Sync + 'static>(
         Ok(transaction) => transaction,
         Err(error) => return store_error(error),
     };
-    let prepared = state.login.prepare(&transaction, &client_id, &scopes);
+    let prepared = match &state.login {
+        LoginMode::Provider(login) => login.prepare(&transaction, &client_id, &scopes),
+        LoginMode::Oidc { login, .. } => login.prepare(&transaction, &client_id, &scopes),
+    };
     if let Ok(prepared) = prepared {
         let raw = prepared.authorization_url();
         let location = valid_url(raw, false)
@@ -280,12 +383,36 @@ async fn callback<C: Send + Sync + 'static>(
     let (scope, pending) = bound.into_parts();
     let transaction = SecretString::new(scope.principal());
     let result = async {
-        let requested = requested_scopes(&state.native, transaction.expose_secret())?;
-        let tokens = pending
-            .finish(code, Some(provider_state), error)
-            .await
-            .map_err(|_| NativeOAuthError::InvalidGrant)?;
-        let verified = state.login.verify(&transaction, &requested, tokens).await?;
+        let (client_id, requested) =
+            requested_authority(&state.native, transaction.expose_secret())?;
+        let verified = match &state.login {
+            LoginMode::Provider(login) => {
+                let tokens = pending
+                    .finish(code, Some(provider_state), error)
+                    .await
+                    .map_err(|_| NativeOAuthError::InvalidGrant)?;
+                login.verify(&transaction, &requested, tokens).await?
+            }
+            LoginMode::Oidc { login, verifier } => {
+                let exchange = pending
+                    .finish_oidc(code, Some(provider_state), error)
+                    .await
+                    .map_err(|_| NativeOAuthError::InvalidGrant)?;
+                let exchange = verifier
+                    .verify(exchange)
+                    .await
+                    .map_err(|_| NativeOAuthError::InvalidGrant)?;
+                let subject = exchange.identity().1.to_owned();
+                let approved = login
+                    .consent(&transaction, &client_id, &requested, exchange)
+                    .await?;
+                VerifiedBrowserLogin {
+                    subject,
+                    approved_scopes: approved.approved_scopes,
+                    credentials: approved.credentials,
+                }
+            }
+        };
         let location = state.native.complete(
             transaction.expose_secret(),
             verified.subject,
@@ -315,8 +442,8 @@ mod tests {
     use crate::{
         native_oauth::{NativeOAuthConfig, NativeOAuthLimits, NativePublicClient},
         upstream_oauth::{
-            pending_store::PendingOAuthLimits, prepare_authorization, OAuthAuthorizationOptions,
-            OAuthClientConfig,
+            pending_store::PendingOAuthLimits, prepare_authorization, prepare_oidc_authorization,
+            OAuthAuthorizationOptions, OAuthClientConfig,
         },
     };
     use axum::{
@@ -385,6 +512,42 @@ mod tests {
                 approved_scopes: requested_scopes.clone(),
                 credentials: Arc::new("offline-fixture-credentials".to_owned()),
             })
+        }
+    }
+
+    struct OidcFixtureLogin {
+        client: OAuthClientConfig,
+        prepare_oidc: bool,
+        consents: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeOidcBrowserLogin<String> for OidcFixtureLogin {
+        fn prepare(
+            &self,
+            _transaction: &SecretString,
+            _client_id: &str,
+            _requested_scopes: &BTreeSet<String>,
+        ) -> Result<PendingOAuthAuthorization, NativeOAuthError> {
+            let scopes = vec!["openid".to_owned(), "provider.read".to_owned()];
+            let options = OAuthAuthorizationOptions::new(CALLBACK);
+            let pending = if self.prepare_oidc {
+                prepare_oidc_authorization(self.client.clone(), scopes, options)
+            } else {
+                prepare_authorization(self.client.clone(), scopes, options)
+            };
+            pending.map_err(|_| NativeOAuthError::Unavailable)
+        }
+
+        async fn consent(
+            &self,
+            _transaction: &SecretString,
+            _client_id: &str,
+            _requested_scopes: &BTreeSet<String>,
+            _exchange: VerifiedOidcExchange,
+        ) -> Result<ApprovedOidcLogin<String>, NativeOAuthError> {
+            self.consents.fetch_add(1, Ordering::SeqCst);
+            Err(NativeOAuthError::InvalidGrant)
         }
     }
 
@@ -468,6 +631,87 @@ mod tests {
             .expect("cookie pair")
             .to_owned();
         (state, cookie)
+    }
+
+    #[tokio::test]
+    async fn oidc_browser_rejects_downgrade_and_unverified_identity_before_consent() {
+        for (prepare_oidc, include_id_token) in [(false, false), (true, false), (true, true)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_server = Arc::clone(&calls);
+            let provider = Router::new().route(
+                "/token",
+                post(move || async move {
+                    calls_for_server.fetch_add(1, Ordering::SeqCst);
+                    let mut response = serde_json::json!({
+                        "access_token": "offline-fixture-token",
+                        "token_type": "Bearer",
+                        "scope": "openid provider.read",
+                        "expires_in": 60
+                    });
+                    if include_id_token {
+                        response["id_token"] = serde_json::json!("not-a-signed-token");
+                    }
+                    Json(response)
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("loopback");
+            let token_url = format!(
+                "http://{}/token",
+                listener.local_addr().expect("bound address")
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, provider)
+                    .await
+                    .expect("fixture server");
+            });
+            let (native, pending) = fixture();
+            let login = Arc::new(OidcFixtureLogin {
+                client: OAuthClientConfig::new_allow_insecure_loopback(
+                    "upstream-fixture",
+                    None,
+                    PROVIDER,
+                    token_url,
+                )
+                .expect("offline provider"),
+                prepare_oidc,
+                consents: AtomicUsize::new(0),
+            });
+            let router = oidc_browser_router(
+                Arc::clone(&native),
+                pending,
+                login.clone(),
+                PROVIDER,
+                PROVIDER_ISSUER,
+                "upstream-fixture",
+                "https://provider.example/jwks",
+            )
+            .expect("router");
+            let (state, cookie) = start(&router).await;
+            let callback = format!(
+                "{CALLBACK_PATH}?{}",
+                query(&[("state", &state), ("code", "offline-code")])
+            );
+            let response = send(&router, &callback, Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(LOCATION));
+            assert!(response.headers()[SET_COOKIE]
+                .to_str()
+                .expect("clear")
+                .contains("Max-Age=0"));
+            let expected_calls = if prepare_oidc { 1 } else { 0 };
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(login.consents.load(Ordering::SeqCst), 0);
+            assert!(native.state.lock().expect("state").pending.is_empty());
+            assert!(native.state.lock().expect("state").codes.is_empty());
+            assert_eq!(
+                send(&router, &callback, Some(&cookie)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            server.abort();
+        }
     }
 
     #[tokio::test]
