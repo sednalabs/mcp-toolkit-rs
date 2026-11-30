@@ -33,6 +33,8 @@ use super::{
 };
 use crate::upstream_oauth::SecretString;
 
+pub mod browser;
+
 const MAX_FORM_BYTES: usize = 8192;
 
 struct UniqueForm(BTreeMap<String, String>);
