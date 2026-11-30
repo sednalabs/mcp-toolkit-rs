@@ -700,7 +700,8 @@ mod tests {
                 .to_str()
                 .expect("clear")
                 .contains("Max-Age=0"));
-            assert_eq!(calls.load(Ordering::SeqCst), usize::from(prepare_oidc));
+            let expected_calls = if prepare_oidc { 1 } else { 0 };
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
             assert_eq!(login.consents.load(Ordering::SeqCst), 0);
             assert!(native.state.lock().expect("state").pending.is_empty());
             assert!(native.state.lock().expect("state").codes.is_empty());
@@ -708,7 +709,7 @@ mod tests {
                 send(&router, &callback, Some(&cookie)).await.status(),
                 StatusCode::BAD_REQUEST
             );
-            assert_eq!(calls.load(Ordering::SeqCst), usize::from(prepare_oidc));
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
             server.abort();
         }
     }
