@@ -69,6 +69,7 @@ pub use dpop::{
 pub use dpop_verifier;
 pub use error::{AuthError, AuthErrorContract};
 pub use mcp_toolkit_http::oauth::AuthorizationServerMetadata;
+pub use providers::{OidcIdentityVerifier, VerifiedOidcExchange};
 pub use replay::{
     InMemoryJtiReplayStore, JtiCache, JtiReplayStore, JtiReplayStoreError, SharedJtiReplayStore,
 };
