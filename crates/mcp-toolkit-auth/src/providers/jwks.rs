@@ -331,7 +331,6 @@ impl Authenticator {
     }
 }
 
-
 /// Verify upstream OIDC code exchanges using operator-pinned issuer, client ID,
 /// JWKS endpoint and RS256. This is separate from inbound MCP bearer validation.
 ///
@@ -353,7 +352,8 @@ pub struct VerifiedOidcExchange {
 
 impl std::fmt::Debug for VerifiedOidcExchange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VerifiedOidcExchange").finish_non_exhaustive()
+        f.debug_struct("VerifiedOidcExchange")
+            .finish_non_exhaustive()
     }
 }
 
@@ -407,11 +407,7 @@ impl OidcIdentityVerifier {
     /// # Security
     /// Never follows JWKS redirects. The cache is dedicated to this issuer
     /// and client, with bounded responses and key-miss refresh cooldown.
-    pub fn new(
-        issuer: &str,
-        client_id: &str,
-        jwks_uri: &str,
-    ) -> Result<Self, AuthError> {
+    pub fn new(issuer: &str, client_id: &str, jwks_uri: &str) -> Result<Self, AuthError> {
         for endpoint in [issuer, jwks_uri] {
             let url = reqwest::Url::parse(endpoint)
                 .map_err(|_| AuthError::ConfigError("Invalid OIDC endpoint".to_owned()))?;
@@ -480,7 +476,11 @@ impl OidcIdentityVerifier {
             .filter(|kid| !kid.is_empty() && kid.len() <= 256)
             .ok_or(AuthError::InvalidToken)?;
         let mut keys = self.keys.get().await?;
-        if !keys.keys.iter().any(|key| key.common.key_id.as_deref() == Some(kid)) {
+        if !keys
+            .keys
+            .iter()
+            .any(|key| key.common.key_id.as_deref() == Some(kid))
+        {
             keys = self.keys.refresh_on_kid_miss().await?;
         }
         let mut matching = keys
@@ -537,7 +537,10 @@ impl OidcIdentityVerifier {
             || now.saturating_sub(claims.iat) > 600
             || claims.iat >= claims.exp
             || claims.exp <= now
-            || claims.azp.as_ref().is_some_and(|azp| azp != &self.client_id)
+            || claims
+                .azp
+                .as_ref()
+                .is_some_and(|azp| azp != &self.client_id)
         {
             return Err(AuthError::InvalidToken);
         }
@@ -604,7 +607,6 @@ mod tests {
         }
     }
 
-
     // Disposable, locally generated RSA signing fixture; never used outside tests.
     const OIDC_RSA_FIXTURE: &str = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRRGJpeXFLU1B0SzZkZ0oKdnhBZ042ajlyZGJNdk5RSE15bGRDbUJ3aDBIaEx3d3J2dDE5U2U5V1BLeHR1bkFudjdXc3gvZTBCTzNjNlZTcwpRcXVTMC9JMmxYek83c2FrQ1haSUlzSm54cXU1eFczV2ZNRy92TnVXN1BiRTA0STNkK1ZESkNlalJtY3VKVmdMCi9JMktvVXZ2YTBiUnZkb3J3ZGlhTmc1cVRUNVM2TDkzbVZGelBMRTN6bXJQU1dtd215bDNEcEtLN0taaWdXZk0KbHVEbWs0bkcvclNnaEdCcUpkZmFyZ0JKY2JjeDg1MzQ1U2U4YTZiZzFIamsrN05vRzFKUlNqd292eWg3VjhJZgpTcE82Wks4VVRhME9aRXJVelVZMUJZbDlXTytlSXpMYXdBK1JkcEUzZ1NKRVdrNGI4Q0dJMEhtT2lFR2IzbDZXClcrV2dKUklUQWdNQkFBRUNnZ0VBSWw3bnZUZzVkZkY2a1RxNGdoVmt0TGtiWGZpWlhlVXh3OFN2bmlrTUh5a2kKblNpbnByUHdCSTdCZjA1SEVtOVk0eUROVkFGMDRjeDZlcHVDSHAyNjdRdTdPMFJnNmVaOHFPOTBMYjRKNkM2KwpDRUhiZ3JLYVV2SEI4bStiUFNiZFNDL1NzQ1VDQmY5SHM3SUplM0RPekJWVFJERkJCTyszV0VhVlBDbUtxU2VkCkRXQ3VodHdTSDNLWWgvQUlFY29zZDQ4YjYvamROVFVvS3lORTdEVTZJS0V6YjlFQ2xrSW9YUDc3dTdVWjN2OHMKbzZUeE5SZDFjSkZDM2NNcUJzSnZnNndCZWNxRlBlc2UvUkIza0VFWnkzYjJBU2NmRkV0SlVpT01jampHcUhKaQowUDMzc0N4Tlg1M09SWGlQNlZYR3NqNy9UNkFCSkRKSVEwM3BkYStwNVFLQmdRRDhlYUJ1RnN5S3c0eEFPV2puCkJNZkpsYnJiNk5mQ1RSc041NlQxSlpwdDFqamhXc01zVEpSdHRUTWpjcEU1My9lRjNvYW5KWVZmTjBHQnlEbXMKc0Rrb1VYR3pqOWJxQTJzUU5SWnNnWEUzTlJ0akhSQWtLcGVKSkhrYjZRMlYxUUg4YXg2bnZuSVNqUmdQbFNKdAp3cStDLzlTQjNQUGVlL0RWT3pFa3YyRXkxd0tCZ1FEZW05YTdsN0NXRkdWZFBrR2VkMzFGWVhiajlGQUEzTlROCnF0TFNneTIwbkM5dnZCZ0RvaWk4QXJDVm51VTluMWJ2MVNwNGtqRXdvTURMR1RLUFZhQytqLzJaTzJ1cTdtNmYKNy9LYnQzZjI1QkoxNjM3UnpRREtPVk5mSW1FNk1UdGhLTHp1SUlwRmxxUUd2ek1FbmdaWWc1eGUvY2kvamVpMQpwbW9ZMmk3dkpRS0JnRUZMWHo4NWJEcXk2Zkd1SjBBZnoxK0Y5cVpxNkduYXNSVitnLzNXZE1MVk5TNnEzM0QwCmVTcUtReWgydDdKRkJ1bTdMQTNNT1Zydm1tUnJHT2RkUjlyeWZUcFlCOWZMZklQYmh1b1c2K1hBT1UzL3RTMzEKU2UxdzNsVm1oMW5wbGJMbkxTMXFwbXUveTZvMEFveHFYaU85OEFLSjF4UUI3NzNscWdiNzY3SlBBb0dCQUtibgpMd1B0d3A5ejRXQWMyblFtNE16Uk82UEVQT3U0cHZFaEgvcG9FaSsxWHJlbXpsYURFWW1OZHJwbnJUY2JyY0lhCkVFTGdVWE5GUStmREY2NXlKQmhjdTJaVkwrK3ozMHVaUzB4SExmSDFwSVczTUptNjI5bkRTMmdyemJ3a3g0R2MKV3JNcndLQldSdHNzSmVOVFhDeW5XT203Mi9VTFFDeFovbmh0dGZ6bEFvR0FOM3pSamMxakM1SDNDNWdzWEdpOQplOVdoM29yTjQrYjNkSXNibnRKTDhZUTloWFFSMms2SkxpQUdSQ055RWVDRFZER0xFL211V0RWd2p3blB4TDN1CkI5anllRnV4cEZUWDhVNk5TLy9TZUx0WGt0U3prOVIxOGZBSnVrVG8xbUJYNWdWb3ZOZXVPbHVsd0UxMmpoZlkKTWxVZzVYbzJEK1Y2eG44RjFpL0d1OTQ9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K";
 
@@ -667,9 +669,14 @@ mod tests {
             id_token: SecretString::new(encode(&header, claims, &signing).expect("sign fixture")),
             expected_nonce: SecretString::new("transaction-nonce"),
         };
-        let verified = verifier.verify(exchange(&claims, "fixture-access")).await
+        let verified = verifier
+            .verify(exchange(&claims, "fixture-access"))
+            .await
             .expect("verified exchange");
-        assert_eq!(verified.identity(), ("https://issuer.example", "provider-user"));
+        assert_eq!(
+            verified.identity(),
+            ("https://issuer.example", "provider-user")
+        );
         let debug = format!("{verified:?}");
         assert!(!debug.contains("provider-user"));
         assert!(!debug.contains("fixture-access"));
@@ -689,9 +696,18 @@ mod tests {
         ] {
             let mut invalid = claims.clone();
             invalid[field] = wrong;
-            assert!(verifier.verify(exchange(&invalid, "fixture-access")).await.is_err(), "{field}");
+            assert!(
+                verifier
+                    .verify(exchange(&invalid, "fixture-access"))
+                    .await
+                    .is_err(),
+                "{field}"
+            );
         }
-        assert!(verifier.verify(exchange(&claims, "different-access")).await.is_err());
+        assert!(verifier
+            .verify(exchange(&claims, "different-access"))
+            .await
+            .is_err());
         let mut invalid = exchange(&claims, "fixture-access");
         let token = invalid.id_token.expose_secret();
         let (prefix, signature) = token.rsplit_once('.').expect("signed compact fixture");
