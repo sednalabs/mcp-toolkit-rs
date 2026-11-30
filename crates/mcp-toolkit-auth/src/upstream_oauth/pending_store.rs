@@ -10,6 +10,8 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
 use super::{oauth_callback_correlation_key, PendingOAuthAuthorization, SecretString};
 
 const MAX_SCOPE_BYTES: usize = 4096;
@@ -109,6 +111,7 @@ pub enum PendingOAuthStoreError {
 pub struct BoundPendingOAuthAuthorization {
     scope: PendingOAuthScope,
     authorization: PendingOAuthAuthorization,
+    browser_digest: Option<String>,
 }
 
 impl BoundPendingOAuthAuthorization {
@@ -211,7 +214,32 @@ impl PendingOAuthStore {
         scope: PendingOAuthScope,
         authorization: PendingOAuthAuthorization,
     ) -> Result<SecretString, PendingOAuthStoreError> {
-        self.insert_at(scope, authorization, Instant::now())
+        self.insert_at(scope, authorization, Instant::now(), None)
+    }
+
+    /// Prepare a single-use transaction bound to a separately delivered browser secret.
+    /// Returns the provider URL and the browser secret, respectively.
+    /// # Errors
+    /// Rejects expired transactions, exhausted capacity, or unavailable state.
+    /// # Security
+    /// Deliver the second value only in a Secure, HttpOnly, SameSite=Lax
+    /// browser cookie. Never include it in the provider URL, callback query,
+    /// logs or model output. Use a distinct cookie per transaction, clear it
+    /// on callback, and set its lifetime no longer than the store lifetime.
+    /// Only consume_browser_callback can claim a browser-bound transaction.
+    pub fn insert_browser_bound(
+        &self,
+        scope: PendingOAuthScope,
+        authorization: PendingOAuthAuthorization,
+    ) -> Result<(SecretString, SecretString), PendingOAuthStoreError> {
+        let browser = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        let url = self.insert_at(
+            scope,
+            authorization,
+            Instant::now(),
+            Some(oauth_callback_correlation_key(&browser)),
+        )?;
+        Ok((url, SecretString::new(browser)))
     }
 
     fn insert_at(
@@ -219,6 +247,7 @@ impl PendingOAuthStore {
         scope: PendingOAuthScope,
         mut authorization: PendingOAuthAuthorization,
         now: Instant,
+        browser_digest: Option<String>,
     ) -> Result<SecretString, PendingOAuthStoreError> {
         let deadline = now
             .checked_add(self.limits.max_lifetime)
@@ -257,6 +286,7 @@ impl PendingOAuthStore {
                     bound: BoundPendingOAuthAuthorization {
                         scope,
                         authorization,
+                        browser_digest,
                     },
                     expires_at,
                 });
@@ -283,7 +313,8 @@ impl PendingOAuthStore {
         expected_redirect_uri: &str,
     ) -> Result<BoundPendingOAuthAuthorization, PendingOAuthStoreError> {
         self.consume_at(state, Instant::now(), |bound| {
-            bound.scope.flow == expected_flow
+            bound.browser_digest.is_none()
+                && bound.scope.flow == expected_flow
                 && bound.authorization.redirect_uri() == expected_redirect_uri
         })
     }
@@ -303,7 +334,39 @@ impl PendingOAuthStore {
         expected_redirect_uri: &str,
     ) -> Result<BoundPendingOAuthAuthorization, PendingOAuthStoreError> {
         self.consume_at(state, Instant::now(), |bound| {
-            &bound.scope == expected_scope
+            bound.browser_digest.is_none()
+                && &bound.scope == expected_scope
+                && bound.authorization.redirect_uri() == expected_redirect_uri
+        })
+    }
+
+    /// Atomically claim a provider transaction only from its initiating browser.
+    /// # Errors
+    /// Missing, incorrect or replayed state or browser secrets, expired entries,
+    /// and wrong routes are indistinguishable; mismatches do not consume state.
+    /// # Security
+    /// Read the browser secret from the exact transaction's secure cookie,
+    /// never from callback query parameters. Reject duplicate cookies before
+    /// invoking this method. The caller must still verify upstream identity,
+    /// actual consent, and the provider callback with the returned authorization.
+    pub fn consume_browser_callback(
+        &self,
+        state: &str,
+        browser_secret: &str,
+        expected_flow: &str,
+        expected_redirect_uri: &str,
+    ) -> Result<BoundPendingOAuthAuthorization, PendingOAuthStoreError> {
+        if browser_secret.len() != 43
+            || !URL_SAFE_NO_PAD
+                .decode(browser_secret)
+                .is_ok_and(|bytes| bytes.len() == 32)
+        {
+            return Err(PendingOAuthStoreError::InvalidTransaction);
+        }
+        let browser_digest = oauth_callback_correlation_key(browser_secret);
+        self.consume_at(state, Instant::now(), |bound| {
+            bound.browser_digest.as_deref() == Some(browser_digest.as_str())
+                && bound.scope.flow == expected_flow
                 && bound.authorization.redirect_uri() == expected_redirect_uri
         })
     }
@@ -480,7 +543,7 @@ mod tests {
         let store = store();
         let a = scope("a", "one");
         let now = Instant::now();
-        let url = store.insert_at(a.clone(), prepare(), now).expect("insert");
+        let url = store.insert_at(a.clone(), prepare(), now, None).expect("insert");
         assert!(store
             .consume_at(&state(&url), now + Duration::from_secs(60), |_| true)
             .is_err());
@@ -499,13 +562,56 @@ mod tests {
         let store = store();
         let now = Instant::now();
         let url = store
-            .insert_at(scope("a", "one"), prepare(), now)
+            .insert_at(scope("a", "one"), prepare(), now, None)
             .expect("insert");
         let (_, authorization) = store
             .consume_callback(&state(&url), "one", CALLBACK)
             .expect("claim")
             .into_parts();
         assert!(authorization.expires_at <= now + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn browser_bound_callbacks_reject_cross_browser_and_legacy_consumption() {
+        let store = store();
+        let a = scope("a", "one");
+        let (url_a, browser_a) = store.insert_browser_bound(a.clone(), prepare()).expect("a");
+        let (url_b, browser_b) = store
+            .insert_browser_bound(scope("b", "one"), prepare())
+            .expect("b");
+        let state_a = state(&url_a);
+        let state_b = state(&url_b);
+        let secret_a = browser_a.expose_secret();
+        let secret_b = browser_b.expose_secret();
+        assert_ne!(secret_a, secret_b);
+        assert!(!url_a.expose_secret().contains(secret_a));
+        assert!(!format!("{browser_a:?}").contains(secret_a));
+        assert!(store.consume_callback(&state_a, "one", CALLBACK).is_err());
+        assert!(store.consume_for_scope(&state_a, &a, CALLBACK).is_err());
+        for invalid in ["", secret_b, &"x".repeat(44)] {
+            assert!(store
+                .consume_browser_callback(&state_a, invalid, "one", CALLBACK)
+                .is_err());
+        }
+        assert!(store
+            .consume_browser_callback(&state_a, secret_a, "other", CALLBACK)
+            .is_err());
+        let (original, _) = store
+            .consume_browser_callback(&state_a, secret_a, "one", CALLBACK)
+            .expect("matching browser")
+            .into_parts();
+        assert_eq!(original, a);
+        assert!(store
+            .consume_browser_callback(&state_a, secret_a, "one", CALLBACK)
+            .is_err());
+        assert!(store
+            .consume_browser_callback(&state_b, secret_b, "one", CALLBACK)
+            .is_ok());
+        let legacy = store.insert(a, prepare()).expect("legacy");
+        assert!(store
+            .consume_browser_callback(&state(&legacy), secret_a, "one", CALLBACK)
+            .is_err());
+        assert!(store.consume_callback(&state(&legacy), "one", CALLBACK).is_ok());
     }
 
     #[test]
