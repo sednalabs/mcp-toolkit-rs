@@ -112,7 +112,10 @@ fn token_reply(result: Result<NativeTokenResponse, NativeOAuthError>) -> Respons
 }
 
 fn form_value<'a>(form: &'a UniqueForm, key: &str) -> Option<&'a str> {
-    form.0.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    form.0
+        .get(key)
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
 }
 
 fn public_client<'a, C>(
@@ -218,7 +221,8 @@ async fn revoke<C: Send + Sync + 'static>(
 mod tests {
     use super::*;
     use crate::native_oauth::{
-        digest, NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits, NativePublicClient,
+        digest, NativeAuthorizationRequest, NativeOAuthConfig, NativeOAuthLimits,
+        NativePublicClient,
     };
     use axum::{
         body::{to_bytes, Body},
@@ -274,7 +278,9 @@ mod tests {
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[PRAGMA], "no-cache");
         let status = response.status();
-        let bytes = to_bytes(response.into_body(), MAX_FORM_BYTES).await.unwrap();
+        let bytes = to_bytes(response.into_body(), MAX_FORM_BYTES)
+            .await
+            .unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
@@ -357,16 +363,31 @@ mod tests {
     async fn malformed_public_client_forms_fail_without_echoing_values() {
         let router = token_router(fixture());
         for (request, expected) in [
-            ("client_id=fixture&client_id=fixture".into(), "invalid_request"),
-            ("client_id=fixture&ignored=one&ignored=two".into(), "invalid_request"),
-            ("client_id=fixture&client_secret=private-fixture".into(), "invalid_client"),
+            (
+                "client_id=fixture&client_id=fixture".into(),
+                "invalid_request",
+            ),
+            (
+                "client_id=fixture&ignored=one&ignored=two".into(),
+                "invalid_request",
+            ),
+            (
+                "client_id=fixture&client_secret=private-fixture".into(),
+                "invalid_client",
+            ),
             ("client_id=other".into(), "invalid_client"),
             ("client_id=fixture".into(), "invalid_request"),
-            (format!("ignored={}", "x".repeat(MAX_FORM_BYTES)), "invalid_request"),
+            (
+                format!("ignored={}", "x".repeat(MAX_FORM_BYTES)),
+                "invalid_request",
+            ),
         ] {
             let (status, body) = send(&router, "/oauth/token", request).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"], expected);
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["error"],
+                expected
+            );
             assert!(!body.contains("private-fixture"));
         }
         let (status, _) = send(
