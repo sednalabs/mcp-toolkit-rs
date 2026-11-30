@@ -11,11 +11,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use http::{header::COOKIE, HeaderMap, HeaderValue};
 
 use super::{oauth_callback_correlation_key, PendingOAuthAuthorization, SecretString};
 
 const MAX_SCOPE_BYTES: usize = 4096;
 const MAX_STATE_BYTES: usize = 4096;
+const MAX_COOKIE_HEADER_BYTES: usize = 16_384;
+const BROWSER_COOKIE_PREFIX: &str = "__Host-mcp-oauth-";
 
 /// Exact, application-owned identity and configured provider-flow namespace.
 ///
@@ -242,6 +245,79 @@ impl PendingOAuthStore {
         Ok((url, SecretString::new(browser)))
     }
 
+    /// Register a browser-bound authorization and return its provider URL and
+    /// sensitive Set-Cookie header value.
+    /// # Errors
+    /// Rejects non-HTTPS callbacks, lifetimes below one second, and store errors.
+    /// # Security
+    /// Append the header only to the initiating HTTPS response, on the same
+    /// origin as the configured callback. The transaction-specific __Host-
+    /// cookie is host-only, Secure, HttpOnly, SameSite=Lax and expires no later
+    /// than the transaction. Do not expose either return value to logs or tools.
+    pub fn insert_browser_cookie(
+        &self,
+        scope: PendingOAuthScope,
+        authorization: PendingOAuthAuthorization,
+    ) -> Result<(SecretString, HeaderValue), PendingOAuthStoreError> {
+        let redirect = reqwest::Url::parse(authorization.redirect_uri())
+            .map_err(|_| PendingOAuthStoreError::InvalidConfiguration)?;
+        if redirect.scheme() != "https" {
+            return Err(PendingOAuthStoreError::InvalidConfiguration);
+        }
+        let name = format!("{BROWSER_COOKIE_PREFIX}{}", authorization.correlation_key());
+        let max_age = authorization
+            .expires_at
+            .saturating_duration_since(Instant::now())
+            .min(self.limits.max_lifetime)
+            .as_secs();
+        if max_age == 0 {
+            return Err(PendingOAuthStoreError::InvalidTransaction);
+        }
+        let (url, browser) = self.insert_browser_bound(scope, authorization)?;
+        let cookie = browser_cookie_header(&name, browser.expose_secret(), max_age)?;
+        Ok((url, cookie))
+    }
+
+    /// Claim a browser-bound callback from its exact transaction cookie and
+    /// return the claimed authorization and a sensitive clearing Set-Cookie.
+    /// # Errors
+    /// Rejects missing, malformed, oversized or duplicate transaction cookies,
+    /// wrong routes, invalid state and replay. Failed admission does not
+    /// consume a valid transaction.
+    /// # Security
+    /// Supply the actual HTTP request headers and trusted configured route.
+    /// Append the clearing header to the same HTTPS origin's response even if
+    /// subsequent provider exchange or consent verification fails. Never accept
+    /// a substitute browser secret from the query or body. This is admission,
+    /// not provider identity or consent verification.
+    pub fn consume_browser_cookie(
+        &self,
+        state: &str,
+        headers: &HeaderMap,
+        expected_flow: &str,
+        expected_redirect_uri: &str,
+    ) -> Result<(BoundPendingOAuthAuthorization, HeaderValue), PendingOAuthStoreError> {
+        if state.is_empty() || state.len() > MAX_STATE_BYTES || state.chars().any(char::is_control)
+        {
+            return Err(PendingOAuthStoreError::InvalidTransaction);
+        }
+        let redirect = reqwest::Url::parse(expected_redirect_uri)
+            .map_err(|_| PendingOAuthStoreError::InvalidTransaction)?;
+        if redirect.scheme() != "https" {
+            return Err(PendingOAuthStoreError::InvalidTransaction);
+        }
+        let name = format!("{BROWSER_COOKIE_PREFIX}{}", oauth_callback_correlation_key(state));
+        let browser = extract_browser_cookie(headers, &name)?;
+        let clear = browser_cookie_header(&name, "", 0)?;
+        let bound = self.consume_browser_callback(
+            state,
+            browser,
+            expected_flow,
+            expected_redirect_uri,
+        )?;
+        Ok((bound, clear))
+    }
+
     fn insert_at(
         &self,
         scope: PendingOAuthScope,
@@ -440,6 +516,51 @@ impl PendingOAuthStore {
     }
 }
 
+fn browser_cookie_header(
+    name: &str,
+    value: &str,
+    max_age: u64,
+) -> Result<HeaderValue, PendingOAuthStoreError> {
+    let mut header = HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age}"
+    ))
+    .map_err(|_| PendingOAuthStoreError::InvalidTransaction)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+fn extract_browser_cookie<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<&'a str, PendingOAuthStoreError> {
+    let mut total = 0usize;
+    let mut browser = None;
+    for header in headers.get_all(COOKIE) {
+        total = total.saturating_add(header.as_bytes().len()).saturating_add(1);
+        if total > MAX_COOKIE_HEADER_BYTES {
+            return Err(PendingOAuthStoreError::InvalidTransaction);
+        }
+        let value = header
+            .to_str()
+            .map_err(|_| PendingOAuthStoreError::InvalidTransaction)?;
+        for pair in value.split(';') {
+            let pair = pair.trim_matches([' ', '\t']);
+            let Some((key, value)) = pair.split_once('=') else {
+                if pair == name {
+                    return Err(PendingOAuthStoreError::InvalidTransaction);
+                }
+                continue;
+            };
+            if key.trim_matches([' ', '\t']) == name
+                && (key != name || browser.replace(value).is_some())
+            {
+                return Err(PendingOAuthStoreError::InvalidTransaction);
+            }
+        }
+    }
+    browser.ok_or(PendingOAuthStoreError::InvalidTransaction)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +737,52 @@ mod tests {
         assert!(store
             .consume_callback(&state(&legacy), "one", CALLBACK)
             .is_ok());
+    }
+
+    #[test]
+    fn browser_cookie_admission_is_transaction_specific_and_single_use() {
+        let store = store();
+        let (url_a, cookie_a) = store
+            .insert_browser_cookie(scope("a", "one"), prepare())
+            .expect("a");
+        let (url_b, cookie_b) = store
+            .insert_browser_cookie(scope("b", "one"), prepare())
+            .expect("b");
+        let state_a = state(&url_a);
+        let state_b = state(&url_b);
+        assert!(cookie_a.is_sensitive());
+        let raw = cookie_a.to_str().expect("cookie");
+        let pair_a = raw.split(';').next().expect("pair");
+        let pair_b = cookie_b.to_str().expect("cookie").split(';').next().expect("pair");
+        let (name_a, secret_a) = pair_a.split_once('=').expect("name and value");
+        assert!(name_a.starts_with("__Host-mcp-oauth-"));
+        assert!(!name_a.contains(&state_a));
+        assert!(!url_a.expose_secret().contains(secret_a));
+        assert!(raw.contains("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age="));
+        let age = raw.rsplit('=').next().expect("age").parse::<u64>().expect("seconds");
+        assert!((1..=60).contains(&age));
+        assert!(!format!("{cookie_a:?}").contains(secret_a));
+        let mut headers = HeaderMap::new();
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        headers.insert(COOKIE, HeaderValue::from_str(pair_b).expect("pair"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        headers.append(COOKIE, HeaderValue::from_str(pair_a).expect("pair"));
+        headers.append(COOKIE, HeaderValue::from_str(pair_a).expect("duplicate"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        headers.insert(COOKIE, HeaderValue::from_str(&format!("{pair_a}; {pair_a}")).expect("duplicate"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        headers.insert(COOKIE, HeaderValue::from_str(&format!("{pair_a}; other={}", "x".repeat(MAX_COOKIE_HEADER_BYTES))).expect("oversized"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        headers.insert(COOKIE, HeaderValue::from_str(&format!("unrelated=1; {pair_a}; {pair_b}")).expect("pairs"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "other", CALLBACK).is_err());
+        let (bound, clear) = store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .expect("matching browser");
+        assert_eq!(bound.into_parts().0, scope("a", "one"));
+        assert!(clear.is_sensitive());
+        assert_eq!(clear.to_str().expect("clear"), format!("{name_a}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
+        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        assert!(store.consume_browser_cookie(&state_b, &headers, "one", CALLBACK).is_ok());
     }
 
     #[test]
