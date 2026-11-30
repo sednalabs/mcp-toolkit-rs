@@ -543,7 +543,9 @@ mod tests {
         let store = store();
         let a = scope("a", "one");
         let now = Instant::now();
-        let url = store.insert_at(a.clone(), prepare(), now, None).expect("insert");
+        let url = store
+            .insert_at(a.clone(), prepare(), now, None)
+            .expect("insert");
         assert!(store
             .consume_at(&state(&url), now + Duration::from_secs(60), |_| true)
             .is_err());
@@ -611,7 +613,9 @@ mod tests {
         assert!(store
             .consume_browser_callback(&state(&legacy), secret_a, "one", CALLBACK)
             .is_err());
-        assert!(store.consume_callback(&state(&legacy), "one", CALLBACK).is_ok());
+        assert!(store
+            .consume_callback(&state(&legacy), "one", CALLBACK)
+            .is_ok());
     }
 
     #[test]
