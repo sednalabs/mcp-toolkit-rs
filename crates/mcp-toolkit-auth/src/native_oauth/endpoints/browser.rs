@@ -1,0 +1,592 @@
+//! Browser-bound native authorization and provider callback routes.
+//!
+//! Login preparation and provider identity/consent verification are trusted
+//! application adapters. No callback query parameter establishes an identity.
+//! Mount on the configured HTTPS issuer only, behind admission and rate limits.
+
+use super::{
+    authorization_request, digest, form_value, invalid_request, store_error, valid_url,
+    NativeOAuthError, NativeOAuthStore, SecretString, UniqueForm, MAX_FORM_BYTES,
+};
+use crate::upstream_oauth::{
+    pending_store::{PendingOAuthScope, PendingOAuthStore},
+    OAuthTokenSet, PendingOAuthAuthorization,
+};
+use axum::{
+    extract::{Query, State},
+    http::{
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, PROXY_AUTHORIZATION, REFERRER_POLICY,
+            SET_COOKIE,
+        },
+        HeaderMap, HeaderValue, StatusCode, Uri,
+    },
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use reqwest::Url;
+use std::{collections::BTreeSet, sync::Arc};
+
+const CALLBACK_PATH: &str = "/oauth/provider/callback";
+const FLOW: &str = "native-browser-login";
+
+/// Verified identity, explicit downstream consent and provider credentials.
+/// This value must be produced by trusted provider verification, never by
+/// deserializing callback or client parameters.
+pub struct VerifiedBrowserLogin<C> {
+    pub subject: String,
+    pub approved_scopes: BTreeSet<String>,
+    pub credentials: Arc<C>,
+}
+
+/// Application-owned provider identity and consent boundary.
+#[async_trait::async_trait]
+pub trait NativeBrowserLogin<C>: Send + Sync {
+    /// Prepare an upstream PKCE transaction for the admitted local request.
+    /// # Errors
+    /// Rejects a request that cannot be securely mapped to provider scopes.
+    /// # Security
+    /// Use trusted provider configuration and retain any OIDC nonce binding
+    /// server-side. Never embed the local transaction secret in the URL.
+    fn prepare(
+        &self,
+        transaction: &SecretString,
+        client_id: &str,
+        requested_scopes: &BTreeSet<String>,
+    ) -> Result<PendingOAuthAuthorization, NativeOAuthError>;
+
+    /// Verify provider identity, token authority and explicit local consent.
+    /// # Errors
+    /// Rejects unverified identity, missing or ambiguous consent and invalid
+    /// credentials. Never accept unverified JWT claims or callback hints.
+    /// # Security
+    /// Validate the configured issuer, audience and nonce where applicable,
+    /// bind the verified principal to these exact exchanged credentials, and
+    /// return only explicitly approved downstream scopes. Provider consent
+    /// alone does not establish downstream consent. No anonymous fallback.
+    async fn verify(
+        &self,
+        transaction: &SecretString,
+        requested_scopes: &BTreeSet<String>,
+        tokens: OAuthTokenSet,
+    ) -> Result<VerifiedBrowserLogin<C>, NativeOAuthError>;
+}
+
+struct BrowserState<C> {
+    native: Arc<NativeOAuthStore<C>>,
+    pending: Arc<PendingOAuthStore>,
+    login: Arc<dyn NativeBrowserLogin<C>>,
+    provider: Url,
+    provider_issuer: String,
+    callback: String,
+}
+
+/// Construct paired browser authorization and callback routes.
+/// # Errors
+/// Rejects insecure provider URLs or an issuer that cannot host the fixed
+/// callback at its own HTTPS origin.
+/// # Security
+/// The pending store is process-local and must be dedicated to this router.
+/// Use the same HTTPS origin for both routes. Do not advertise these routes
+/// until the provider verification adapter and deployment are qualified.
+/// The adapter must not treat a local transaction as an authenticated user.
+pub fn browser_router<C: Send + Sync + 'static>(
+    native: Arc<NativeOAuthStore<C>>,
+    pending: Arc<PendingOAuthStore>,
+    login: Arc<dyn NativeBrowserLogin<C>>,
+    provider_endpoint: &str,
+    provider_issuer: &str,
+) -> Result<Router, NativeOAuthError> {
+    if !valid_url(provider_endpoint, false) || !valid_url(provider_issuer, false) {
+        return Err(NativeOAuthError::InvalidConfiguration);
+    }
+    let issuer =
+        Url::parse(&native.config.issuer).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    if issuer.path() != "/" || issuer.query().is_some() {
+        return Err(NativeOAuthError::InvalidConfiguration);
+    }
+    let provider =
+        Url::parse(provider_endpoint).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let callback_url = issuer
+        .join(CALLBACK_PATH)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?
+        .to_string();
+    let state = Arc::new(BrowserState {
+        native,
+        pending,
+        login,
+        provider,
+        provider_issuer: provider_issuer.to_owned(),
+        callback: callback_url,
+    });
+    Ok(Router::new()
+        .route(
+            "/oauth/authorize",
+            get(authorize::<C>).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route(
+            CALLBACK_PATH,
+            get(callback::<C>).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .with_state(state))
+}
+
+fn form(headers: &HeaderMap, uri: &Uri) -> Option<UniqueForm> {
+    if uri.query().is_none_or(|query| query.len() > MAX_FORM_BYTES)
+        || headers.contains_key(AUTHORIZATION)
+        || headers.contains_key(PROXY_AUTHORIZATION)
+    {
+        return None;
+    }
+    Query::<UniqueForm>::try_from_uri(uri)
+        .ok()
+        .map(|Query(form)| form)
+}
+
+fn redirect(location: HeaderValue, cookie: HeaderValue) -> Response {
+    let mut response = (
+        StatusCode::SEE_OTHER,
+        [
+            (LOCATION, location),
+            (CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (PRAGMA, HeaderValue::from_static("no-cache")),
+            (REFERRER_POLICY, HeaderValue::from_static("no-referrer")),
+        ],
+    )
+        .into_response();
+    response.headers_mut().append(SET_COOKIE, cookie);
+    response
+}
+
+fn sensitive_location(value: &str) -> Option<HeaderValue> {
+    let mut header = HeaderValue::from_str(value).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+
+fn cancel<C>(store: &NativeOAuthStore<C>, transaction: &str) {
+    if let Ok(mut state) = store.state.lock() {
+        let _ = state.pending.remove(&digest(transaction));
+    }
+}
+
+fn requested_scopes<C>(
+    store: &NativeOAuthStore<C>,
+    transaction: &str,
+) -> Result<BTreeSet<String>, NativeOAuthError> {
+    let mut state = store
+        .state
+        .lock()
+        .map_err(|_| NativeOAuthError::Unavailable)?;
+    state.prune(std::time::Instant::now());
+    state
+        .pending
+        .get(&digest(transaction))
+        .map(|pending| pending.request.scopes.clone())
+        .ok_or(NativeOAuthError::InvalidGrant)
+}
+
+async fn authorize<C: Send + Sync + 'static>(
+    State(state): State<Arc<BrowserState<C>>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Some(request) = form(&headers, &uri)
+        .as_ref()
+        .and_then(authorization_request)
+    else {
+        return invalid_request();
+    };
+    let client_id = request.client_id.clone();
+    let scopes = request.scopes.clone();
+    let transaction = match state.native.begin(request) {
+        Ok(transaction) => transaction,
+        Err(error) => return store_error(error),
+    };
+    let prepared = state.login.prepare(&transaction, &client_id, &scopes);
+    if let Ok(prepared) = prepared {
+        let raw = prepared.authorization_url();
+        let location = valid_url(raw, false)
+            .then(|| Url::parse(raw).ok())
+            .flatten()
+            .filter(|url| {
+                url.origin() == state.provider.origin()
+                    && url.path() == state.provider.path()
+                    && prepared.redirect_uri() == state.callback
+                    && !raw.contains(transaction.expose_secret())
+                    && !url.query_pairs().any(|(key, value)| {
+                        key.contains(transaction.expose_secret())
+                            || value.contains(transaction.expose_secret())
+                    })
+            })
+            .and_then(|url| sensitive_location(url.as_str()));
+        if let Some(location) = location {
+            // Before login, this scope is an opaque transaction binding, not
+            // an asserted principal. Native and pending stores bound capacity.
+            if let Ok(scope) = PendingOAuthScope::new(transaction.expose_secret(), FLOW) {
+                if let Ok((_, cookie)) = state.pending.insert_browser_cookie(scope, prepared) {
+                    return redirect(location, cookie);
+                }
+            }
+        }
+    }
+    cancel(&state.native, transaction.expose_secret());
+    store_error(NativeOAuthError::Unavailable)
+}
+
+async fn callback<C: Send + Sync + 'static>(
+    State(state): State<Arc<BrowserState<C>>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let Some(form) = form(&headers, &uri) else {
+        return invalid_request();
+    };
+    const FIELDS: &[&str] = &[
+        "state",
+        "code",
+        "error",
+        "error_description",
+        "error_uri",
+        "scope",
+        "authuser",
+        "prompt",
+        "iss",
+    ];
+    let code = form_value(&form, "code");
+    let error = form_value(&form, "error");
+    let Some(provider_state) = form_value(&form, "state") else {
+        return invalid_request();
+    };
+    if form.0.keys().any(|key| !FIELDS.contains(&key.as_str()))
+        || code.is_some() == error.is_some()
+        || (form.0.contains_key("code") && code.is_none())
+        || (form.0.contains_key("error") && error.is_none())
+        || form
+            .0
+            .get("iss")
+            .is_some_and(|issuer| issuer != &state.provider_issuer)
+    {
+        return invalid_request();
+    }
+    let Ok((bound, clear)) =
+        state
+            .pending
+            .consume_browser_cookie(provider_state, &headers, FLOW, &state.callback)
+    else {
+        return invalid_request();
+    };
+    let (scope, pending) = bound.into_parts();
+    let transaction = SecretString::new(scope.principal());
+    let result = async {
+        let requested = requested_scopes(&state.native, transaction.expose_secret())?;
+        let tokens = pending
+            .finish(code, Some(provider_state), error)
+            .await
+            .map_err(|_| NativeOAuthError::InvalidGrant)?;
+        let verified = state.login.verify(&transaction, &requested, tokens).await?;
+        let location = state.native.complete(
+            transaction.expose_secret(),
+            verified.subject,
+            &verified.approved_scopes,
+            verified.credentials,
+        )?;
+        sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)
+    }
+    .await;
+    match result {
+        Ok(location) => redirect(location, clear),
+        Err(error) => {
+            cancel(&state.native, transaction.expose_secret());
+            let mut response = store_error(error);
+            response
+                .headers_mut()
+                .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            response.headers_mut().append(SET_COOKIE, clear);
+            response
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        native_oauth::{NativeOAuthConfig, NativeOAuthLimits, NativePublicClient},
+        upstream_oauth::{
+            pending_store::PendingOAuthLimits, prepare_authorization, OAuthAuthorizationOptions,
+            OAuthClientConfig,
+        },
+    };
+    use axum::{
+        body::Body,
+        http::{header::COOKIE, Request},
+        routing::post,
+        Json,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tower::ServiceExt;
+
+    const RESOURCE: &str = "https://mcp.example/mcp";
+    const CALLBACK: &str = "https://mcp.example/oauth/provider/callback";
+    const PROVIDER: &str = "https://provider.example/authorize";
+    const PROVIDER_ISSUER: &str = "https://provider.example";
+    const REDIRECT: &str = "http://127.0.0.1:5555/callback";
+    const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    struct FixtureLogin {
+        client: OAuthClientConfig,
+        verifies: AtomicUsize,
+        consent: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl NativeBrowserLogin<String> for FixtureLogin {
+        fn prepare(
+            &self,
+            _transaction: &SecretString,
+            client_id: &str,
+            requested_scopes: &BTreeSet<String>,
+        ) -> Result<PendingOAuthAuthorization, NativeOAuthError> {
+            assert_eq!(client_id, "fixture");
+            assert_eq!(requested_scopes, &BTreeSet::from(["read".to_owned()]));
+            prepare_authorization(
+                self.client.clone(),
+                vec!["provider.read".to_owned()],
+                OAuthAuthorizationOptions::new(CALLBACK),
+            )
+            .map_err(|_| NativeOAuthError::Unavailable)
+        }
+
+        async fn verify(
+            &self,
+            _transaction: &SecretString,
+            requested_scopes: &BTreeSet<String>,
+            tokens: OAuthTokenSet,
+        ) -> Result<VerifiedBrowserLogin<String>, NativeOAuthError> {
+            self.verifies.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(tokens.scope.as_deref(), Some("provider.read"));
+            assert_eq!(
+                tokens
+                    .access_token
+                    .as_ref()
+                    .map(SecretString::expose_secret),
+                Some("offline-fixture-token")
+            );
+            if !self.consent {
+                return Err(NativeOAuthError::InvalidGrant);
+            }
+            Ok(VerifiedBrowserLogin {
+                subject: "verified-fixture-subject".to_owned(),
+                approved_scopes: requested_scopes.clone(),
+                credentials: Arc::new("offline-fixture-credentials".to_owned()),
+            })
+        }
+    }
+
+    fn fixture() -> (Arc<NativeOAuthStore<String>>, Arc<PendingOAuthStore>) {
+        let native = NativeOAuthStore::new(NativeOAuthConfig {
+            issuer: "https://mcp.example".to_owned(),
+            resource: RESOURCE.to_owned(),
+            clients: vec![NativePublicClient {
+                client_id: "fixture".to_owned(),
+                redirect_uris: vec![REDIRECT.to_owned()],
+                scopes: BTreeSet::from(["read".to_owned()]),
+            }],
+            limits: NativeOAuthLimits {
+                max_pending: 2,
+                max_grants: 2,
+                pending_ttl: Duration::from_secs(60),
+                code_ttl: Duration::from_secs(30),
+                access_ttl: Duration::from_secs(60),
+                grant_ttl: Duration::from_secs(120),
+            },
+        })
+        .expect("native fixture");
+        let pending = PendingOAuthStore::new(PendingOAuthLimits {
+            max_pending: 2,
+            max_pending_per_principal: 1,
+            max_lifetime: Duration::from_secs(60),
+            max_authorization_url_bytes: 4096,
+        })
+        .expect("pending fixture");
+        (Arc::new(native), Arc::new(pending))
+    }
+
+    fn query(fields: &[(&str, &str)]) -> String {
+        let mut url = Url::parse("https://fixture.example").expect("fixture URL");
+        url.query_pairs_mut().extend_pairs(fields.iter().copied());
+        url.query().expect("query").to_owned()
+    }
+
+    async fn send(router: &Router, path: &str, cookie: Option<&str>) -> Response {
+        let mut request = Request::get(path);
+        if let Some(cookie) = cookie {
+            request = request.header(COOKIE, cookie);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("router");
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        response
+    }
+
+    async fn start(router: &Router) -> (String, String) {
+        let fields = query(&[
+            ("response_type", "code"),
+            ("client_id", "fixture"),
+            ("redirect_uri", REDIRECT),
+            ("resource", RESOURCE),
+            ("state", "original-client-state"),
+            ("scope", "read"),
+            ("code_challenge", &digest(VERIFIER)),
+            ("code_challenge_method", "S256"),
+        ]);
+        let response = send(router, &format!("/oauth/authorize?{fields}"), None).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert!(response.headers()[LOCATION].is_sensitive());
+        assert!(response.headers()[SET_COOKIE].is_sensitive());
+        let url = Url::parse(response.headers()[LOCATION].to_str().expect("location"))
+            .expect("provider URL");
+        let state = url
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .expect("provider state")
+            .1
+            .into_owned();
+        let cookie = response.headers()[SET_COOKIE]
+            .to_str()
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+        (state, cookie)
+    }
+
+    #[tokio::test]
+    async fn browser_callback_is_single_use_and_requires_verified_consent() {
+        for consent in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_for_server = Arc::clone(&calls);
+            let provider = Router::new().route(
+                "/token",
+                post(move || async move {
+                    calls_for_server.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "access_token": "offline-fixture-token",
+                        "token_type": "Bearer",
+                        "scope": "provider.read",
+                        "expires_in": 60
+                    }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("loopback");
+            let token_url = format!(
+                "http://{}/token",
+                listener.local_addr().expect("bound address")
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, provider)
+                    .await
+                    .expect("fixture server");
+            });
+            let (native, pending) = fixture();
+            let login = Arc::new(FixtureLogin {
+                client: OAuthClientConfig::new_allow_insecure_loopback(
+                    "upstream-fixture",
+                    None,
+                    PROVIDER,
+                    token_url,
+                )
+                .expect("offline provider"),
+                verifies: AtomicUsize::new(0),
+                consent,
+            });
+            let router = browser_router(
+                Arc::clone(&native),
+                pending,
+                login.clone(),
+                PROVIDER,
+                PROVIDER_ISSUER,
+            )
+            .expect("router");
+            let (state, cookie) = start(&router).await;
+            let (other_state, other_cookie) = start(&router).await;
+            let callback = format!(
+                "{CALLBACK_PATH}?{}",
+                query(&[("state", &state), ("code", "offline-code")])
+            );
+            for wrong in [None, Some(other_cookie.as_str())] {
+                let response = send(&router, &callback, wrong).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(!response.headers().contains_key(SET_COOKIE));
+            }
+            let duplicate = format!("{callback}&state=duplicate");
+            assert_eq!(
+                send(&router, &duplicate, Some(&cookie)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            let wrong_issuer = format!("{callback}&iss=https%3A%2F%2Fwrong.example");
+            assert_eq!(
+                send(&router, &wrong_issuer, Some(&cookie)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let response = send(&router, &callback, Some(&cookie)).await;
+            assert!(response.headers()[SET_COOKIE]
+                .to_str()
+                .expect("clear")
+                .contains("Max-Age=0"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(login.verifies.load(Ordering::SeqCst), 1);
+            if consent {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let location = response.headers()[LOCATION]
+                    .to_str()
+                    .expect("local redirect");
+                assert!(!location.contains("offline-fixture-token"));
+                let url = Url::parse(location).expect("redirect");
+                let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+                assert_eq!(pairs["state"], "original-client-state");
+                let tokens = native
+                    .exchange_code("fixture", REDIRECT, RESOURCE, &pairs["code"], VERIFIER)
+                    .expect("local code");
+                let grant = native
+                    .verified_grant(tokens.access_token.expose_secret())
+                    .expect("verified grant");
+                assert_eq!(grant.subject, "verified-fixture-subject");
+                assert_eq!(grant.credentials.as_str(), "offline-fixture-credentials");
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(!response.headers().contains_key(LOCATION));
+            }
+            assert_eq!(
+                send(&router, &callback, Some(&cookie)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            let denied = format!(
+                "{CALLBACK_PATH}?{}",
+                query(&[("state", &other_state), ("error", "access_denied")])
+            );
+            let response = send(&router, &denied, Some(&other_cookie)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.headers()[SET_COOKIE]
+                .to_str()
+                .expect("clear")
+                .contains("Max-Age=0"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(login.verifies.load(Ordering::SeqCst), 1);
+            assert!(native.state.lock().expect("state").pending.is_empty());
+            server.abort();
+        }
+    }
+}
