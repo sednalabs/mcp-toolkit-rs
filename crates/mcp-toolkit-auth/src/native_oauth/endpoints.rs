@@ -1,8 +1,9 @@
-//! Bounded public-client token and local revocation HTTP routes.
+//! Bounded public-client authorization, token and local revocation HTTP routes.
 //!
 //! Mount behind the application's HTTPS transport admission and rate limits.
-//! These routes do not implement upstream login, consent, callback, discovery,
-//! provider revocation, or distributed custody.
+//! Authorization admission delegates login preparation to a trusted adapter.
+//! Consent, callback verification, discovery, provider revocation and distributed
+//! custody remain application responsibilities.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,10 +113,13 @@ pub fn authorization_router<C: Send + Sync + 'static>(
     if !valid_url(provider_endpoint, false) {
         return Err(NativeOAuthError::InvalidConfiguration);
     }
-    let endpoint = reqwest::Url::parse(provider_endpoint)
-        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let endpoint =
+        reqwest::Url::parse(provider_endpoint).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     Ok(Router::new()
-        .route("/oauth/authorize", get(authorize::<C>))
+        .route(
+            "/oauth/authorize",
+            get(authorize::<C>).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .with_state((store, starter, endpoint)))
 }
 
@@ -184,7 +188,13 @@ async fn authorize<C: Send + Sync + 'static>(
         let raw = url.expose_secret();
         let location = (valid_url(raw, false)
             && reqwest::Url::parse(raw).is_ok_and(|url| {
-                url.origin() == endpoint.origin() && url.path() == endpoint.path()
+                url.origin() == endpoint.origin()
+                    && url.path() == endpoint.path()
+                    && !raw.contains(transaction.expose_secret())
+                    && !url.query_pairs().any(|(key, value)| {
+                        key.contains(transaction.expose_secret())
+                            || value.contains(transaction.expose_secret())
+                    })
             }))
         .then(|| HeaderValue::from_str(raw).ok())
         .flatten();
@@ -203,7 +213,7 @@ async fn authorize<C: Send + Sync + 'static>(
     }
     // Do not retain a local pending authorization when upstream login failed.
     if let Ok(mut state) = store.state.lock() {
-        state.pending.remove(&digest(transaction.expose_secret()));
+        let _ = state.pending.remove(&digest(transaction.expose_secret()));
     }
     error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
 }
@@ -362,9 +372,7 @@ async fn revoke<C: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_oauth::{
-        NativeOAuthConfig, NativeOAuthLimits, NativePublicClient,
-    };
+    use crate::native_oauth::{NativeOAuthConfig, NativeOAuthLimits, NativePublicClient};
     use axum::{
         body::{to_bytes, Body},
         http::{header::CONTENT_TYPE, Request},
