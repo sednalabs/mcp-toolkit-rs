@@ -331,6 +331,239 @@ impl Authenticator {
     }
 }
 
+/// Verify upstream OIDC code exchanges using operator-pinned issuer, client ID,
+/// JWKS endpoint and RS256. This is separate from inbound MCP bearer validation.
+///
+/// JWKS must be obtained from trusted provider configuration, never from the
+/// token or a callback parameter. Only a single intended audience is accepted.
+pub struct OidcIdentityVerifier {
+    issuer: String,
+    client_id: String,
+    keys: JwksCache,
+}
+
+/// An upstream exchange whose ID token has passed cryptographic and
+/// transaction-binding checks. This does not confer downstream MCP consent.
+pub struct VerifiedOidcExchange {
+    issuer: String,
+    subject: String,
+    tokens: crate::upstream_oauth::OAuthTokenSet,
+}
+
+impl std::fmt::Debug for VerifiedOidcExchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedOidcExchange")
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedOidcExchange {
+    /// Return the stable provider identity (issuer, subject), not email.
+    pub fn identity(&self) -> (&str, &str) {
+        (&self.issuer, &self.subject)
+    }
+
+    /// Consume the verified exchange and return identity and provider tokens.
+    ///
+    /// Keep the credentials separate from downstream MCP access tokens.
+    pub fn into_parts(self) -> (String, String, crate::upstream_oauth::OAuthTokenSet) {
+        (self.issuer, self.subject, self.tokens)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OidcAudience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(serde::Deserialize)]
+struct OidcIdentityClaims {
+    iss: String,
+    sub: String,
+    aud: OidcAudience,
+    exp: u64,
+    iat: u64,
+    nonce: String,
+    #[serde(default, deserialize_with = "present_string")]
+    azp: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    at_hash: Option<String>,
+}
+
+fn present_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <String as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
+impl OidcIdentityVerifier {
+    /// Construct an RS256 verifier with trusted HTTPS endpoints.
+    ///
+    /// # Errors
+    /// Rejects invalid endpoint configuration or HTTP client construction.
+    /// # Security
+    /// Never follows JWKS redirects. The cache is dedicated to this issuer
+    /// and client, with bounded responses and key-miss refresh cooldown.
+    pub fn new(issuer: &str, client_id: &str, jwks_uri: &str) -> Result<Self, AuthError> {
+        for endpoint in [issuer, jwks_uri] {
+            let url = reqwest::Url::parse(endpoint)
+                .map_err(|_| AuthError::ConfigError("Invalid OIDC endpoint".to_owned()))?;
+            if url.scheme() != "https"
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || endpoint.trim() != endpoint
+            {
+                return Err(AuthError::ConfigError("Invalid OIDC endpoint".to_owned()));
+            }
+        }
+        if client_id.trim().is_empty() || client_id.trim() != client_id {
+            return Err(AuthError::ConfigError("Invalid OIDC client ID".to_owned()));
+        }
+        let mut keys = JwksCache::new(jwks_uri.to_owned(), Duration::from_secs(300));
+        keys.client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| AuthError::ConfigError("OIDC JWKS client unavailable".to_owned()))?;
+        Ok(Self {
+            issuer: issuer.to_owned(),
+            client_id: client_id.to_owned(),
+            keys,
+        })
+    }
+
+    /// Consume the exact code exchange and verify its signed identity token.
+    ///
+    /// # Errors
+    /// Rejects invalid signatures, claims, nonce or access-token binding;
+    /// unavailable keys also fail closed. No credentials are returned on error.
+    /// # Security
+    /// RS256 is pinned, issuer and audience must match exactly, and ID tokens
+    /// must have been issued within ten minutes (30 seconds future tolerance).
+    /// The optional OIDC at_hash is verified against this exchange's access
+    /// token. No raw tokens, nonce or subject are emitted in errors.
+    pub async fn verify(
+        &self,
+        exchange: crate::upstream_oauth::UnverifiedOidcExchange,
+    ) -> Result<VerifiedOidcExchange, AuthError> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use jsonwebtoken::jwk::{KeyAlgorithm, KeyOperations};
+        use sha2::{Digest, Sha256};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let compact = exchange.id_token.expose_secret();
+        if compact.is_empty() || compact.len() > 32 * 1024 || exchange.expected_nonce.is_empty() {
+            return Err(AuthError::InvalidToken);
+        }
+        let header = decode_header(compact).map_err(|_| AuthError::InvalidToken)?;
+        if header.alg != Algorithm::RS256
+            || header
+                .typ
+                .as_deref()
+                .is_some_and(|typ| !typ.eq_ignore_ascii_case("JWT"))
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        let kid = header
+            .kid
+            .as_deref()
+            .filter(|kid| !kid.is_empty() && kid.len() <= 256)
+            .ok_or(AuthError::InvalidToken)?;
+        let mut keys = self.keys.get().await?;
+        if !keys
+            .keys
+            .iter()
+            .any(|key| key.common.key_id.as_deref() == Some(kid))
+        {
+            keys = self.keys.refresh_on_kid_miss().await?;
+        }
+        let mut matching = keys
+            .keys
+            .iter()
+            .filter(|key| key.common.key_id.as_deref() == Some(kid));
+        let jwk = matching.next().ok_or(AuthError::InvalidToken)?;
+        if matching.next().is_some()
+            || jwk
+                .common
+                .public_key_use
+                .as_ref()
+                .is_some_and(|usage| !matches!(usage, PublicKeyUse::Signature))
+            || jwk
+                .common
+                .key_algorithm
+                .as_ref()
+                .is_some_and(|alg| *alg != KeyAlgorithm::RS256)
+            || jwk
+                .common
+                .key_operations
+                .as_ref()
+                .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        let key = DecodingKey::from_jwk(jwk).map_err(|_| AuthError::InvalidToken)?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.client_id]);
+        validation.required_spec_claims = required_claims();
+        validation.validate_nbf = true;
+        validation.leeway = 0;
+        let claims = decode::<OidcIdentityClaims>(compact, &key, &validation)
+            .map_err(|_| AuthError::InvalidToken)?
+            .claims;
+        let correct_audience = match &claims.aud {
+            OidcAudience::Single(aud) => aud == &self.client_id,
+            OidcAudience::Multiple(aud) => aud.as_slice() == [self.client_id.as_str()],
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| AuthError::InvalidToken)?
+            .as_secs();
+        if claims.iss != self.issuer
+            || !correct_audience
+            || claims.sub.is_empty()
+            || claims.sub.len() > 255
+            || !claims.sub.is_ascii()
+            || claims.sub.trim() != claims.sub
+            || claims.sub.bytes().any(|byte| byte.is_ascii_control())
+            || claims.nonce != exchange.expected_nonce.expose_secret()
+            || claims.iat > now.saturating_add(30)
+            || now.saturating_sub(claims.iat) > 600
+            || claims.iat >= claims.exp
+            || claims.exp <= now
+            || claims
+                .azp
+                .as_ref()
+                .is_some_and(|azp| azp != &self.client_id)
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        let access = exchange
+            .tokens
+            .access_token
+            .as_ref()
+            .filter(|token| !token.is_empty())
+            .ok_or(AuthError::InvalidToken)?;
+        if let Some(at_hash) = claims.at_hash {
+            let digest = Sha256::digest(access.expose_secret().as_bytes());
+            if at_hash != URL_SAFE_NO_PAD.encode(&digest[..16]) {
+                return Err(AuthError::InvalidToken);
+            }
+        }
+        Ok(VerifiedOidcExchange {
+            issuer: claims.iss,
+            subject: claims.sub,
+            tokens: exchange.tokens,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{is_json_content_type, JwksCache, JwksState, JWKS_KID_MISS_REFRESH_COOLDOWN};
@@ -372,6 +605,115 @@ mod tests {
                 }),
             }],
         }
+    }
+
+    // Disposable, locally generated RSA signing fixture; never used outside tests.
+    const OIDC_RSA_FIXTURE: &str = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRRGJpeXFLU1B0SzZkZ0oKdnhBZ042ajlyZGJNdk5RSE15bGRDbUJ3aDBIaEx3d3J2dDE5U2U5V1BLeHR1bkFudjdXc3gvZTBCTzNjNlZTcwpRcXVTMC9JMmxYek83c2FrQ1haSUlzSm54cXU1eFczV2ZNRy92TnVXN1BiRTA0STNkK1ZESkNlalJtY3VKVmdMCi9JMktvVXZ2YTBiUnZkb3J3ZGlhTmc1cVRUNVM2TDkzbVZGelBMRTN6bXJQU1dtd215bDNEcEtLN0taaWdXZk0KbHVEbWs0bkcvclNnaEdCcUpkZmFyZ0JKY2JjeDg1MzQ1U2U4YTZiZzFIamsrN05vRzFKUlNqd292eWg3VjhJZgpTcE82Wks4VVRhME9aRXJVelVZMUJZbDlXTytlSXpMYXdBK1JkcEUzZ1NKRVdrNGI4Q0dJMEhtT2lFR2IzbDZXClcrV2dKUklUQWdNQkFBRUNnZ0VBSWw3bnZUZzVkZkY2a1RxNGdoVmt0TGtiWGZpWlhlVXh3OFN2bmlrTUh5a2kKblNpbnByUHdCSTdCZjA1SEVtOVk0eUROVkFGMDRjeDZlcHVDSHAyNjdRdTdPMFJnNmVaOHFPOTBMYjRKNkM2KwpDRUhiZ3JLYVV2SEI4bStiUFNiZFNDL1NzQ1VDQmY5SHM3SUplM0RPekJWVFJERkJCTyszV0VhVlBDbUtxU2VkCkRXQ3VodHdTSDNLWWgvQUlFY29zZDQ4YjYvamROVFVvS3lORTdEVTZJS0V6YjlFQ2xrSW9YUDc3dTdVWjN2OHMKbzZUeE5SZDFjSkZDM2NNcUJzSnZnNndCZWNxRlBlc2UvUkIza0VFWnkzYjJBU2NmRkV0SlVpT01jampHcUhKaQowUDMzc0N4Tlg1M09SWGlQNlZYR3NqNy9UNkFCSkRKSVEwM3BkYStwNVFLQmdRRDhlYUJ1RnN5S3c0eEFPV2puCkJNZkpsYnJiNk5mQ1RSc041NlQxSlpwdDFqamhXc01zVEpSdHRUTWpjcEU1My9lRjNvYW5KWVZmTjBHQnlEbXMKc0Rrb1VYR3pqOWJxQTJzUU5SWnNnWEUzTlJ0akhSQWtLcGVKSkhrYjZRMlYxUUg4YXg2bnZuSVNqUmdQbFNKdAp3cStDLzlTQjNQUGVlL0RWT3pFa3YyRXkxd0tCZ1FEZW05YTdsN0NXRkdWZFBrR2VkMzFGWVhiajlGQUEzTlROCnF0TFNneTIwbkM5dnZCZ0RvaWk4QXJDVm51VTluMWJ2MVNwNGtqRXdvTURMR1RLUFZhQytqLzJaTzJ1cTdtNmYKNy9LYnQzZjI1QkoxNjM3UnpRREtPVk5mSW1FNk1UdGhLTHp1SUlwRmxxUUd2ek1FbmdaWWc1eGUvY2kvamVpMQpwbW9ZMmk3dkpRS0JnRUZMWHo4NWJEcXk2Zkd1SjBBZnoxK0Y5cVpxNkduYXNSVitnLzNXZE1MVk5TNnEzM0QwCmVTcUtReWgydDdKRkJ1bTdMQTNNT1Zydm1tUnJHT2RkUjlyeWZUcFlCOWZMZklQYmh1b1c2K1hBT1UzL3RTMzEKU2UxdzNsVm1oMW5wbGJMbkxTMXFwbXUveTZvMEFveHFYaU85OEFLSjF4UUI3NzNscWdiNzY3SlBBb0dCQUtibgpMd1B0d3A5ejRXQWMyblFtNE16Uk82UEVQT3U0cHZFaEgvcG9FaSsxWHJlbXpsYURFWW1OZHJwbnJUY2JyY0lhCkVFTGdVWE5GUStmREY2NXlKQmhjdTJaVkwrK3ozMHVaUzB4SExmSDFwSVczTUptNjI5bkRTMmdyemJ3a3g0R2MKV3JNcndLQldSdHNzSmVOVFhDeW5XT203Mi9VTFFDeFovbmh0dGZ6bEFvR0FOM3pSamMxakM1SDNDNWdzWEdpOQplOVdoM29yTjQrYjNkSXNibnRKTDhZUTloWFFSMms2SkxpQUdSQ055RWVDRFZER0xFL211V0RWd2p3blB4TDN1CkI5anllRnV4cEZUWDhVNk5TLy9TZUx0WGt0U3prOVIxOGZBSnVrVG8xbUJYNWdWb3ZOZXVPbHVsd0UxMmpoZlkKTWxVZzVYbzJEK1Y2eG44RjFpL0d1OTQ9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K";
+
+    #[tokio::test]
+    async fn oidc_verification_binds_signed_identity_to_exchange() {
+        use crate::upstream_oauth::{OAuthTokenSet, SecretString, UnverifiedOidcExchange};
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let verifier = super::OidcIdentityVerifier::new(
+            "https://issuer.example",
+            "fixture-client",
+            "https://issuer.example/jwks",
+        )
+        .expect("trusted OIDC configuration");
+        let jwks = serde_json::from_value(json!({
+            "keys": [{
+                "kty": "RSA", "kid": "fixture", "alg": "RS256", "use": "sig",
+                "key_ops": ["verify"], "e": "AQAB",
+                "n": "24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw"
+            }]
+        })).expect("fixture JWKS");
+        let install_keys = |set: JwkSet| {
+            let now = Instant::now();
+            *verifier.keys.state.write().expect("fixture cache") = JwksState {
+                fetched_at: Some(now),
+                set: Some(set),
+                next_refresh_at: Some(now + Duration::from_secs(300)),
+            };
+        };
+        install_keys(jwks);
+        let pem = STANDARD.decode(OIDC_RSA_FIXTURE).expect("fixture PEM");
+        let signing = EncodingKey::from_rsa_pem(&pem).expect("fixture signing key");
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("fixture".to_owned());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("fixture clock")
+            .as_secs();
+        let digest = Sha256::digest(b"fixture-access");
+        let claims = json!({
+            "iss": "https://issuer.example", "sub": "provider-user",
+            "aud": "fixture-client", "azp": "fixture-client",
+            "exp": now + 300, "iat": now, "nonce": "transaction-nonce",
+            "at_hash": URL_SAFE_NO_PAD.encode(&digest[..16])
+        });
+        let exchange = |claims: &serde_json::Value, access: &str| UnverifiedOidcExchange {
+            tokens: OAuthTokenSet {
+                access_token: Some(SecretString::new(access)),
+                refresh_token: None,
+                expires_in: Some(300),
+                scope: Some("openid".to_owned()),
+                token_type: Some("Bearer".to_owned()),
+                refresh_token_expires_in: None,
+            },
+            id_token: SecretString::new(encode(&header, claims, &signing).expect("sign fixture")),
+            expected_nonce: SecretString::new("transaction-nonce"),
+        };
+        let verified = verifier
+            .verify(exchange(&claims, "fixture-access"))
+            .await
+            .expect("verified exchange");
+        assert_eq!(
+            verified.identity(),
+            ("https://issuer.example", "provider-user")
+        );
+        let debug = format!("{verified:?}");
+        assert!(!debug.contains("provider-user"));
+        assert!(!debug.contains("fixture-access"));
+        for (field, wrong) in [
+            ("iss", json!("https://other.example")),
+            ("aud", json!(["fixture-client", "other-client"])),
+            ("aud", json!("other-client")),
+            ("azp", json!("other-client")),
+            ("azp", json!(null)),
+            ("nonce", json!("different-transaction")),
+            ("sub", json!("")),
+            ("iat", json!(now + 120)),
+            ("iat", json!(now.saturating_sub(601))),
+            ("exp", json!(now.saturating_sub(1))),
+            ("at_hash", json!("not-the-access-hash")),
+            ("at_hash", json!(null)),
+        ] {
+            let mut invalid = claims.clone();
+            invalid[field] = wrong;
+            assert!(
+                verifier
+                    .verify(exchange(&invalid, "fixture-access"))
+                    .await
+                    .is_err(),
+                "{field}"
+            );
+        }
+        assert!(verifier
+            .verify(exchange(&claims, "different-access"))
+            .await
+            .is_err());
+        let mut invalid = exchange(&claims, "fixture-access");
+        let token = invalid.id_token.expose_secret();
+        let (prefix, signature) = token.rsplit_once('.').expect("signed compact fixture");
+        let first = if signature.starts_with('A') { 'B' } else { 'A' };
+        invalid.id_token = SecretString::new(format!("{prefix}.{first}{}", &signature[1..]));
+        assert!(verifier.verify(invalid).await.is_err());
     }
 
     #[test]

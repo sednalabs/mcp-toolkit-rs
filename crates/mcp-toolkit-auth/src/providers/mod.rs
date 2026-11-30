@@ -25,6 +25,7 @@ use crate::AuthError;
 
 pub(crate) use introspection::IntrospectionCache;
 pub(crate) use jwks::JwksCache;
+pub use jwks::{OidcIdentityVerifier, VerifiedOidcExchange};
 
 /// Reads and buffers a response body while enforcing a size limit to prevent resource exhaustion.
 ///
