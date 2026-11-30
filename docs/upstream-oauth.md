@@ -204,3 +204,16 @@ and revocation. The trusted application calls `complete` only after its own
 provider callback verifies identity and consent. This store is process-local;
 restart invalidates its tokens. Dynamic registration, durable multi-replica
 custody and provider-specific login routes are not implemented by this module.
+
+### Native public-client token routes
+
+`native_oauth::endpoints::token_router` supplies the shared Axum POST
+`/oauth/token` and `/oauth/revoke` routes for a `NativeOAuthStore`. The token
+route accepts form-encoded public-client authorization-code (S256) and refresh
+grants with the exact `resource`, and returns only local MCP tokens. Both routes
+reject duplicate fields and unsupported client authentication, limit request
+bodies to 8 KiB, and emit non-cacheable responses without echoing secrets.
+Revocation invalidates local grants only. Mount behind HTTPS transport admission
+and application rate limits only once trusted login, consent, and provider
+callback handling are implemented. The router does not advertise discovery or
+activate a hosted OAuth server by itself.
