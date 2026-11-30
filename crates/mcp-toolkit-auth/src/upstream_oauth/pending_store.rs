@@ -535,7 +535,9 @@ fn extract_browser_cookie<'a>(
     let mut total = 0usize;
     let mut browser = None;
     for header in headers.get_all(COOKIE) {
-        total = total.saturating_add(header.as_bytes().len()).saturating_add(1);
+        total = total
+            .saturating_add(header.as_bytes().len())
+            .saturating_add(1);
         if total > MAX_COOKIE_HEADER_BYTES {
             return Err(PendingOAuthStoreError::InvalidTransaction);
         }
