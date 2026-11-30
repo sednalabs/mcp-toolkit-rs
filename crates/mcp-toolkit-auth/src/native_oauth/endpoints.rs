@@ -113,8 +113,8 @@ pub fn authorization_router<C: Send + Sync + 'static>(
     if !valid_url(provider_endpoint, false) {
         return Err(NativeOAuthError::InvalidConfiguration);
     }
-    let endpoint =
-        reqwest::Url::parse(provider_endpoint).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let endpoint = reqwest::Url::parse(provider_endpoint)
+        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     Ok(Router::new()
         .route(
             "/oauth/authorize",
@@ -186,8 +186,10 @@ async fn authorize<C: Send + Sync + 'static>(
     let result = starter.start(transaction.clone(), client_id, scopes).await;
     if let Ok(url) = result {
         let raw = url.expose_secret();
-        let location = (valid_url(raw, false)
-            && reqwest::Url::parse(raw).is_ok_and(|url| {
+        let location = valid_url(raw, false)
+            .then(|| reqwest::Url::parse(raw).ok())
+            .flatten()
+            .filter(|url| {
                 url.origin() == endpoint.origin()
                     && url.path() == endpoint.path()
                     && !raw.contains(transaction.expose_secret())
@@ -195,9 +197,8 @@ async fn authorize<C: Send + Sync + 'static>(
                         key.contains(transaction.expose_secret())
                             || value.contains(transaction.expose_secret())
                     })
-            }))
-        .then(|| HeaderValue::from_str(raw).ok())
-        .flatten();
+            })
+            .and_then(|url| HeaderValue::from_str(url.as_str()).ok());
         if let Some(location) = location {
             return (
                 StatusCode::SEE_OTHER,
@@ -485,7 +486,7 @@ mod tests {
         let store = fixture();
         let starter = Arc::new(FixtureLogin {
             calls: std::sync::atomic::AtomicUsize::new(0),
-            url: "https://provider.example/login?state=upstream-fixture",
+            url: "https://provider.example/login?state=upstream-fixture&hint=café",
         });
         let router = authorization_router(
             store.clone(),
@@ -511,7 +512,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             response.headers()[LOCATION],
-            "https://provider.example/login?state=upstream-fixture"
+            "https://provider.example/login?state=upstream-fixture&hint=caf%C3%A9"
         );
         assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()[REFERRER_POLICY], "no-referrer");
