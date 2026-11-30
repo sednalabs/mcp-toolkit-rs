@@ -252,8 +252,8 @@ impl PendingOAuthStore {
     /// # Security
     /// Append the header only to the initiating HTTPS response, on the same
     /// origin as the configured callback. The transaction-specific __Host-
-    /// cookie is host-only, Secure, HttpOnly, SameSite=Lax and expires no later
-    /// than the transaction. Do not expose either return value to logs or tools.
+    /// cookie is host-only, Secure, HttpOnly, SameSite=Lax and has a bounded
+    /// Max-Age. Server-side expiry remains authoritative. Do not expose either return value to logs or tools.
     pub fn insert_browser_cookie(
         &self,
         scope: PendingOAuthScope,
@@ -306,15 +306,14 @@ impl PendingOAuthStore {
         if redirect.scheme() != "https" {
             return Err(PendingOAuthStoreError::InvalidTransaction);
         }
-        let name = format!("{BROWSER_COOKIE_PREFIX}{}", oauth_callback_correlation_key(state));
+        let name = format!(
+            "{BROWSER_COOKIE_PREFIX}{}",
+            oauth_callback_correlation_key(state)
+        );
         let browser = extract_browser_cookie(headers, &name)?;
         let clear = browser_cookie_header(&name, "", 0)?;
-        let bound = self.consume_browser_callback(
-            state,
-            browser,
-            expected_flow,
-            expected_redirect_uri,
-        )?;
+        let bound =
+            self.consume_browser_callback(state, browser, expected_flow, expected_redirect_uri)?;
         Ok((bound, clear))
     }
 
@@ -753,36 +752,78 @@ mod tests {
         assert!(cookie_a.is_sensitive());
         let raw = cookie_a.to_str().expect("cookie");
         let pair_a = raw.split(';').next().expect("pair");
-        let pair_b = cookie_b.to_str().expect("cookie").split(';').next().expect("pair");
+        let pair_b = cookie_b
+            .to_str()
+            .expect("cookie")
+            .split(';')
+            .next()
+            .expect("pair");
         let (name_a, secret_a) = pair_a.split_once('=').expect("name and value");
         assert!(name_a.starts_with("__Host-mcp-oauth-"));
         assert!(!name_a.contains(&state_a));
         assert!(!url_a.expose_secret().contains(secret_a));
         assert!(raw.contains("; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age="));
-        let age = raw.rsplit('=').next().expect("age").parse::<u64>().expect("seconds");
+        let age = raw
+            .rsplit('=')
+            .next()
+            .expect("age")
+            .parse::<u64>()
+            .expect("seconds");
         assert!((1..=60).contains(&age));
         assert!(!format!("{cookie_a:?}").contains(secret_a));
         let mut headers = HeaderMap::new();
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
         headers.insert(COOKIE, HeaderValue::from_str(pair_b).expect("pair"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
         headers.append(COOKIE, HeaderValue::from_str(pair_a).expect("pair"));
         headers.append(COOKIE, HeaderValue::from_str(pair_a).expect("duplicate"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
-        headers.insert(COOKIE, HeaderValue::from_str(&format!("{pair_a}; {pair_a}")).expect("duplicate"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
-        headers.insert(COOKIE, HeaderValue::from_str(&format!("{pair_a}; other={}", "x".repeat(MAX_COOKIE_HEADER_BYTES))).expect("oversized"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
-        headers.insert(COOKIE, HeaderValue::from_str(&format!("unrelated=1; {pair_a}; {pair_b}")).expect("pairs"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "other", CALLBACK).is_err());
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{pair_a}; {pair_a}")).expect("duplicate"),
+        );
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{pair_a}; other={}",
+                "x".repeat(MAX_COOKIE_HEADER_BYTES)
+            ))
+            .expect("oversized"),
+        );
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("unrelated=1; {pair_a}; {pair_b}")).expect("pairs"),
+        );
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "other", CALLBACK)
+            .is_err());
         let (bound, clear) = store
             .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
             .expect("matching browser");
         assert_eq!(bound.into_parts().0, scope("a", "one"));
         assert!(clear.is_sensitive());
-        assert_eq!(clear.to_str().expect("clear"), format!("{name_a}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0"));
-        assert!(store.consume_browser_cookie(&state_a, &headers, "one", CALLBACK).is_err());
-        assert!(store.consume_browser_cookie(&state_b, &headers, "one", CALLBACK).is_ok());
+        assert_eq!(
+            clear.to_str().expect("clear"),
+            format!("{name_a}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+        );
+        assert!(store
+            .consume_browser_cookie(&state_a, &headers, "one", CALLBACK)
+            .is_err());
+        assert!(store
+            .consume_browser_cookie(&state_b, &headers, "one", CALLBACK)
+            .is_ok());
     }
 
     #[test]
