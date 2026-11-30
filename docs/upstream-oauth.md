@@ -76,6 +76,20 @@ Do not log the browser URL, state, or returned tokens, and never send tokens
 back in the browser response. Cancellation removes pending local transactions
 only, not previously exchanged provider credentials.
 
+For a hosted browser flow, use `insert_browser_bound` instead of `insert`.
+It generates a separate high-entropy browser secret and retains only its digest
+alongside the prepared authorization. Send the secret in a transaction-specific
+Secure, HttpOnly, SameSite=Lax cookie with a bounded lifetime (never in the
+provider URL or callback query). Reject duplicate cookies and clear the
+transaction cookie when handling the callback. Use `consume_browser_callback`
+with the cookie secret, provider state and configured route/redirect URI.
+Wrong-browser, wrong-route and replayed callbacks are denied; the older
+callback consumption methods cannot claim a browser-bound transaction.
+The browser secret is not a verified identity or consent decision: the
+application must independently verify upstream identity and user consent
+before issuing a local MCP authorization code. This is a process-local
+custody primitive, not a complete cookie handler or deployed OAuth flow.
+
 `PendingOAuthAuthorization` is intentionally an in-process value: it contains
 the PKCE verifier and monotonic expiry state and is not serializable. A
 multi-instance service must use sticky routing for the complete authorization
