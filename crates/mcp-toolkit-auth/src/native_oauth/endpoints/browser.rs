@@ -102,6 +102,8 @@ pub trait NativeOidcBrowserLogin<C>: Send + Sync {
     ) -> Result<PendingOAuthAuthorization, NativeOAuthError>;
 
     /// Admit only explicitly approved downstream authority for a verified identity.
+    /// With the explicit consent router, this runs only after the user approves
+    /// the exact displayed request; validate the provider credentials and scopes.
     /// # Errors
     /// Rejects missing consent, incorrect provider scopes or invalid credentials.
     /// # Security
@@ -269,14 +271,15 @@ fn browser_router_inner<C: Send + Sync + 'static>(
         .route(
             CALLBACK_PATH,
             get(callback::<C>).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
-        )
-        ;
+        );
     let router = if explicit_consent {
         router.route(CONSENT_PATH, post(consent_decision::<C>))
     } else {
         router
     };
-    Ok(router.layer(DefaultBodyLimit::max(MAX_FORM_BYTES)).with_state(state))
+    Ok(router
+        .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
+        .with_state(state))
 }
 
 fn form(headers: &HeaderMap, uri: &Uri) -> Option<UniqueForm> {
@@ -321,7 +324,7 @@ fn cancel<C>(store: &NativeOAuthStore<C>, transaction: &str) {
 fn requested_authority<C>(
     store: &NativeOAuthStore<C>,
     transaction: &str,
-) -> Result<(String, BTreeSet<String>), NativeOAuthError> {
+) -> Result<(String, BTreeSet<String>, String), NativeOAuthError> {
     let mut state = store
         .state
         .lock()
@@ -334,6 +337,7 @@ fn requested_authority<C>(
             (
                 pending.request.client_id.clone(),
                 pending.request.scopes.clone(),
+                pending.request.redirect_uri.clone(),
             )
         })
         .ok_or(NativeOAuthError::InvalidGrant)
@@ -435,7 +439,7 @@ async fn callback<C: Send + Sync + 'static>(
     let (scope, pending) = bound.into_parts();
     let transaction = SecretString::new(scope.principal());
     let result = async {
-        let (client_id, requested) =
+        let (client_id, requested, redirect_uri) =
             requested_authority(&state.native, transaction.expose_secret())?;
         let verified = match &state.login {
             LoginMode::Provider(login) => {
@@ -467,6 +471,7 @@ async fn callback<C: Send + Sync + 'static>(
                     })?;
                     let mut response = consent_page(
                         &state.native.config.resource,
+                        &redirect_uri,
                         &client_id,
                         &issuer,
                         &subject,
@@ -532,6 +537,7 @@ fn display_text(value: &str) -> String {
 
 fn consent_page(
     resource: &str,
+    redirect_uri: &str,
     client: &str,
     issuer: &str,
     subject: &str,
@@ -539,6 +545,7 @@ fn consent_page(
     handle: &str,
 ) -> Response {
     let resource = display_text(resource);
+    let redirect_uri = display_text(redirect_uri);
     let client = display_text(client);
     let issuer = display_text(issuer);
     let subject = display_text(subject);
@@ -547,7 +554,8 @@ fn consent_page(
     let html = format!(
         r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>Authorize MCP client</title>
 <h1>Authorize MCP client?</h1><dl><dt>Client</dt><dd>{client}</dd>
-<dt>Resource</dt><dd>{resource}</dd><dt>Identity issuer</dt><dd>{issuer}</dd>
+<dt>Resource</dt><dd>{resource}</dd><dt>Client redirect</dt><dd>{redirect_uri}</dd>
+<dt>Identity issuer</dt><dd>{issuer}</dd>
 <dt>Verified subject</dt><dd>{subject}</dd><dt>Requested scopes</dt><dd>{scopes}</dd></dl>
 <form method="post" action="/oauth/consent" autocomplete="off">
 <input type="hidden" name="handle" value="{handle}">
@@ -558,12 +566,12 @@ fn consent_page(
     (
         StatusCode::OK,
         [
-            (CONTENT_TYPE.as_str(), "text/html; charset=utf-8"),
-            (CACHE_CONTROL.as_str(), "no-store"),
-            (PRAGMA.as_str(), "no-cache"),
+            ("content-type", "text/html; charset=utf-8"),
+            ("cache-control", "no-store"),
+            ("pragma", "no-cache"),
             // Origin-only avoids leaking callback query credentials in Referer
             // without making the browser's subsequent POST Origin opaque.
-            (REFERRER_POLICY.as_str(), "origin"),
+            ("referrer-policy", "origin"),
             ("content-security-policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
             ("x-content-type-options", "nosniff"),
             ("x-frame-options", "DENY"),
@@ -621,7 +629,7 @@ async fn consent_decision<C: Send + Sync + 'static>(
         BrowserConsentDecision::Approved(request) => {
             let transaction = request.transaction;
             let result = async {
-                let (client_id, scopes) = requested_authority(
+                let (client_id, scopes, _) = requested_authority(
                     &state.native, transaction.expose_secret(),
                 )?;
                 if client_id != request.client_id
@@ -1079,7 +1087,7 @@ mod tests {
                 }
                 for replay in [false, true] {
                     let request = Request::post(CONSENT_PATH)
-                        .header(ORIGIN, "https://mcp.example").header(COOKIE, &consent_cookie)
+                        .header(ORIGIN, "https://mcp.example").header(COOKIE, consent_cookie.as_str())
                         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
                         .body(Body::from(payload.clone())).expect("request");
                     let decision = router.clone().oneshot(request).await.expect("router");
