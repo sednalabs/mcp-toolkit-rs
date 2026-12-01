@@ -346,8 +346,8 @@ fn deny_authorization<C>(
         .pending
         .remove(&digest(transaction))
         .ok_or(NativeOAuthError::InvalidGrant)?;
-    let mut redirect = Url::parse(&pending.request.redirect_uri)
-        .map_err(|_| NativeOAuthError::InvalidGrant)?;
+    let mut redirect =
+        Url::parse(&pending.request.redirect_uri).map_err(|_| NativeOAuthError::InvalidGrant)?;
     redirect
         .query_pairs_mut()
         .append_pair("error", "access_denied")
