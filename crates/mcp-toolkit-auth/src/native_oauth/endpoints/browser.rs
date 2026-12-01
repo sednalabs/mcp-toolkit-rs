@@ -20,8 +20,8 @@ use axum::{
     extract::{rejection::FormRejection, DefaultBodyLimit, Query, State},
     http::{
         header::{
-            AUTHORIZATION, CACHE_CONTROL, LOCATION, PRAGMA, PROXY_AUTHORIZATION, REFERRER_POLICY,
-            CONTENT_TYPE, ORIGIN, SET_COOKIE,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN, PRAGMA,
+            PROXY_AUTHORIZATION, REFERRER_POLICY, SET_COOKIE,
         },
         HeaderMap, HeaderValue, StatusCode, Uri,
     },
@@ -216,7 +216,11 @@ pub fn oidc_browser_consent_router<C: Send + Sync + 'static>(
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let consent = BrowserConsentStore::new(
         native.config.limits.max_pending,
-        native.config.limits.pending_ttl.min(std::time::Duration::from_secs(300)),
+        native
+            .config
+            .limits
+            .pending_ttl
+            .min(std::time::Duration::from_secs(300)),
     )?;
     browser_router_inner(
         native,
@@ -253,7 +257,13 @@ fn browser_router_inner<C: Send + Sync + 'static>(
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?
         .to_string();
     let origin = issuer.origin().ascii_serialization();
-    let explicit_consent = matches!(&login, LoginMode::Oidc { consent: Some(_), .. });
+    let explicit_consent = matches!(
+        &login,
+        LoginMode::Oidc {
+            consent: Some(_),
+            ..
+        }
+    );
     let state = Arc::new(BrowserState {
         native,
         pending,
@@ -449,7 +459,11 @@ async fn callback<C: Send + Sync + 'static>(
                     .map_err(|_| NativeOAuthError::InvalidGrant)?;
                 login.verify(&transaction, &requested, tokens).await?
             }
-            LoginMode::Oidc { login, verifier, consent } => {
+            LoginMode::Oidc {
+                login,
+                verifier,
+                consent,
+            } => {
                 let exchange = pending
                     .finish_oidc(code, Some(provider_state), error)
                     .await
@@ -498,8 +512,8 @@ async fn callback<C: Send + Sync + 'static>(
             &verified.approved_scopes,
             verified.credentials,
         )?;
-        let location = sensitive_location(location.expose_secret())
-            .ok_or(NativeOAuthError::InvalidGrant)?;
+        let location =
+            sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)?;
         Ok(redirect(location, clear.clone()))
     }
     .await;
@@ -528,7 +542,8 @@ fn display_text(value: &str) -> String {
             ascii.extend(ch.escape_default());
         }
     }
-    ascii.replace('&', "&amp;")
+    ascii
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -572,18 +587,24 @@ fn consent_page(
             // Origin-only avoids leaking callback query credentials in Referer
             // without making the browser's subsequent POST Origin opaque.
             ("referrer-policy", "origin"),
-            ("content-security-policy", "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+            (
+                "content-security-policy",
+                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            ),
             ("x-content-type-options", "nosniff"),
             ("x-frame-options", "DENY"),
         ],
         html,
-    ).into_response()
+    )
+        .into_response()
 }
 
 fn exact_header(headers: &HeaderMap, key: axum::http::header::HeaderName, value: &str) -> bool {
     let all = headers.get_all(key);
     let mut values = all.iter();
-    values.next().is_some_and(|header| header.as_bytes() == value.as_bytes())
+    values
+        .next()
+        .is_some_and(|header| header.as_bytes() == value.as_bytes())
         && values.next().is_none()
 }
 
@@ -615,7 +636,12 @@ async fn consent_decision<C: Send + Sync + 'static>(
         Some("deny") => false,
         _ => return invalid_request(),
     };
-    let LoginMode::Oidc { login, consent: Some(consent), .. } = &state.login else {
+    let LoginMode::Oidc {
+        login,
+        consent: Some(consent),
+        ..
+    } = &state.login
+    else {
         return invalid_request();
     };
     let (decision, clear) = match consent.decide(handle, &headers, approve) {
@@ -629,24 +655,27 @@ async fn consent_decision<C: Send + Sync + 'static>(
         BrowserConsentDecision::Approved(request) => {
             let transaction = request.transaction;
             let result = async {
-                let (client_id, scopes, _) = requested_authority(
-                    &state.native, transaction.expose_secret(),
-                )?;
+                let (client_id, scopes, _) =
+                    requested_authority(&state.native, transaction.expose_secret())?;
                 if client_id != request.client_id
                     || scopes != request.scopes
-                    || request.payload.identity() != (request.issuer.as_str(), request.subject.as_str())
+                    || request.payload.identity()
+                        != (request.issuer.as_str(), request.subject.as_str())
                 {
                     return Err(NativeOAuthError::InvalidGrant);
                 }
-                let approved = login.consent(
-                    &transaction, &client_id, &scopes, request.payload,
-                ).await?;
+                let approved = login
+                    .consent(&transaction, &client_id, &scopes, request.payload)
+                    .await?;
                 let location = state.native.complete(
-                    transaction.expose_secret(), request.subject,
-                    &approved.approved_scopes, approved.credentials,
+                    transaction.expose_secret(),
+                    request.subject,
+                    &approved.approved_scopes,
+                    approved.credentials,
                 )?;
                 sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)
-            }.await;
+            }
+            .await;
             (transaction, result)
         }
     };
@@ -655,7 +684,9 @@ async fn consent_decision<C: Send + Sync + 'static>(
         Err(error) => {
             cancel(&state.native, transaction.expose_secret());
             let mut response = store_error(error);
-            response.headers_mut().insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+            response
+                .headers_mut()
+                .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
             response.headers_mut().append(SET_COOKIE, clear);
             response
         }
@@ -686,7 +717,10 @@ mod tests {
 
     #[test]
     fn consent_display_escapes_markup_and_bidi() {
-        assert_eq!(display_text("<script>&\"'"), "&lt;script&gt;&amp;&quot;&#39;");
+        assert_eq!(
+            display_text("<script>&\"'"),
+            "&lt;script&gt;&amp;&quot;&#39;"
+        );
         assert_eq!(display_text("a\u{202e}b"), "a\\u{202e}b");
     }
 
@@ -980,7 +1014,14 @@ mod tests {
 
     #[tokio::test]
     async fn signed_oidc_browser_binds_nonce_consent_and_local_code() {
-        for (correct_nonce, approve, explicit) in [(false, true, false), (true, false, false), (true, true, false), (false, true, true), (true, false, true), (true, true, true)] {
+        for (correct_nonce, approve, explicit) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
             let nonce = Arc::new(std::sync::Mutex::new(String::new()));
             let calls = Arc::new(AtomicUsize::new(0));
             let provider_nonce = Arc::clone(&nonce);
@@ -1039,7 +1080,12 @@ mod tests {
                 LoginMode::Oidc {
                     login: login.clone(),
                     verifier: Arc::new(verifier),
-                    consent: explicit.then(|| Arc::new(BrowserConsentStore::new(2, Duration::from_secs(60)).expect("consent fixture"))),
+                    consent: explicit.then(|| {
+                        Arc::new(
+                            BrowserConsentStore::new(2, Duration::from_secs(60))
+                                .expect("consent fixture"),
+                        )
+                    }),
                 },
                 PROVIDER,
                 PROVIDER_ISSUER,
@@ -1063,33 +1109,78 @@ mod tests {
                 assert!(!response.headers().contains_key(LOCATION));
                 assert_eq!(login.consents.load(Ordering::SeqCst), 0);
                 assert!(native.state.lock().expect("state").codes.is_empty());
-                let consent_cookie = response.headers().get_all(SET_COOKIE).iter()
-                    .find(|header| header.to_str().expect("cookie").starts_with("__Host-mcp-consent-"))
-                    .expect("consent cookie").to_str().expect("cookie").split(';').next().expect("pair").to_owned();
+                let consent_cookie = response
+                    .headers()
+                    .get_all(SET_COOKIE)
+                    .iter()
+                    .find(|header| {
+                        header
+                            .to_str()
+                            .expect("cookie")
+                            .starts_with("__Host-mcp-consent-")
+                    })
+                    .expect("consent cookie")
+                    .to_str()
+                    .expect("cookie")
+                    .split(';')
+                    .next()
+                    .expect("pair")
+                    .to_owned();
                 let old_response = std::mem::replace(&mut response, invalid_request());
-                let body = axum::body::to_bytes(old_response.into_body(), 16384).await.expect("page");
+                let body = axum::body::to_bytes(old_response.into_body(), 16384)
+                    .await
+                    .expect("page");
                 let page = std::str::from_utf8(&body).expect("HTML");
                 assert!(page.contains("signed-fixture-subject"));
                 assert!(!page.contains("offline-fixture-token"));
-                let handle = page.split("name=\"handle\" value=\"").nth(1).expect("handle").split('"').next().expect("value");
-                let payload = format!("handle={handle}&decision={}", if approve { "approve" } else { "deny" });
+                let handle = page
+                    .split("name=\"handle\" value=\"")
+                    .nth(1)
+                    .expect("handle")
+                    .split('"')
+                    .next()
+                    .expect("value");
+                let payload = format!(
+                    "handle={handle}&decision={}",
+                    if approve { "approve" } else { "deny" }
+                );
                 for (origin, proof, body) in [
-                    ("https://wrong.example", consent_cookie.as_str(), payload.clone()),
+                    (
+                        "https://wrong.example",
+                        consent_cookie.as_str(),
+                        payload.clone(),
+                    ),
                     ("https://mcp.example", cookie.as_str(), payload.clone()),
-                    ("https://mcp.example", consent_cookie.as_str(), format!("{payload}&decision=approve")),
+                    (
+                        "https://mcp.example",
+                        consent_cookie.as_str(),
+                        format!("{payload}&decision=approve"),
+                    ),
                 ] {
                     let request = Request::post(CONSENT_PATH)
-                        .header(ORIGIN, origin).header(COOKIE, proof)
+                        .header(ORIGIN, origin)
+                        .header(COOKIE, proof)
                         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .body(Body::from(body)).expect("request");
-                    assert_eq!(router.clone().oneshot(request).await.expect("router").status(), StatusCode::BAD_REQUEST);
+                        .body(Body::from(body))
+                        .expect("request");
+                    assert_eq!(
+                        router
+                            .clone()
+                            .oneshot(request)
+                            .await
+                            .expect("router")
+                            .status(),
+                        StatusCode::BAD_REQUEST
+                    );
                     assert!(native.state.lock().expect("state").codes.is_empty());
                 }
                 for replay in [false, true] {
                     let request = Request::post(CONSENT_PATH)
-                        .header(ORIGIN, "https://mcp.example").header(COOKIE, consent_cookie.as_str())
+                        .header(ORIGIN, "https://mcp.example")
+                        .header(COOKIE, consent_cookie.as_str())
                         .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-                        .body(Body::from(payload.clone())).expect("request");
+                        .body(Body::from(payload.clone()))
+                        .expect("request");
                     let decision = router.clone().oneshot(request).await.expect("router");
                     if replay {
                         assert_eq!(decision.status(), StatusCode::BAD_REQUEST);
