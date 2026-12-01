@@ -1240,8 +1240,8 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::SEE_OTHER);
                 let location = &response.headers()[LOCATION];
                 assert!(location.is_sensitive());
-                let mut url = Url::parse(location.to_str().expect("redirect"))
-                    .expect("redirect URL");
+                let location = location.to_str().expect("redirect");
+                let mut url = Url::parse(location).expect("redirect URL");
                 let pairs: std::collections::BTreeMap<_, _> =
                     url.query_pairs().into_owned().collect();
                 assert_eq!(pairs.len(), 2);
