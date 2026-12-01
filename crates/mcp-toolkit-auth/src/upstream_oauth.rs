@@ -918,7 +918,11 @@ impl RefreshTokenProvider {
             .and_then(|duration| now.checked_add(duration))
             .unwrap_or(now);
         let refresh_after = strict_deadline.map_or(refresh_after, |deadline| {
-            refresh_after.min(deadline.checked_sub(ACCESS_TOKEN_REFRESH_SKEW).unwrap_or(now))
+            refresh_after.min(
+                deadline
+                    .checked_sub(ACCESS_TOKEN_REFRESH_SKEW)
+                    .unwrap_or(now),
+            )
         });
         *writer = Some(CachedAccessToken {
             value: access_token.clone(),
@@ -1120,7 +1124,11 @@ pub fn validate_strict_access_token_response(
         .split_whitespace()
         .collect();
     let valid_secret = |token: &SecretString| {
-        !token.is_empty() && token.expose_secret().bytes().all(|byte| byte.is_ascii_graphic())
+        !token.is_empty()
+            && token
+                .expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
     };
     if expected.is_empty()
         || granted != expected
@@ -1129,7 +1137,10 @@ pub fn validate_strict_access_token_response(
             .as_deref()
             .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
         || !tokens.access_token.as_ref().is_some_and(valid_secret)
-        || tokens.refresh_token.as_ref().is_some_and(|token| !valid_secret(token))
+        || tokens
+            .refresh_token
+            .as_ref()
+            .is_some_and(|token| !valid_secret(token))
     {
         return Err(UpstreamOAuthError::InvalidStrictTokenResponse);
     }
@@ -4149,11 +4160,19 @@ mod tests {
         ));
         assert!(provider.replacement_refresh_token().await.is_none());
         assert_eq!(
-            provider.access_token().await.expect("valid retry").expose_secret(),
+            provider
+                .access_token()
+                .await
+                .expect("valid retry")
+                .expose_secret(),
             "good-access"
         );
         assert_eq!(
-            provider.access_token().await.expect("cached").expose_secret(),
+            provider
+                .access_token()
+                .await
+                .expect("cached")
+                .expose_secret(),
             "good-access"
         );
         let replacement = provider
@@ -4163,7 +4182,9 @@ mod tests {
         assert_eq!(replacement.refresh_token.expose_secret(), "good-rotation");
         let bodies = requests.lock().expect("requests");
         assert_eq!(bodies.len(), 2);
-        assert!(bodies.iter().all(|body| body.contains("refresh_token=refresh-secret")));
+        assert!(bodies
+            .iter()
+            .all(|body| body.contains("refresh_token=refresh-secret")));
     }
 
     #[test]
