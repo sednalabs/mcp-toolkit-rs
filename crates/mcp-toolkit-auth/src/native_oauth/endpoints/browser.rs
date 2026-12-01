@@ -331,6 +331,30 @@ fn cancel<C>(store: &NativeOAuthStore<C>, transaction: &str) {
     }
 }
 
+// Only called after browser-bound consent has been consumed. Use the exact
+// previously admitted redirect and state; never accept either from the POST.
+fn deny_authorization<C>(
+    store: &NativeOAuthStore<C>,
+    transaction: &str,
+) -> Result<HeaderValue, NativeOAuthError> {
+    let mut state = store
+        .state
+        .lock()
+        .map_err(|_| NativeOAuthError::Unavailable)?;
+    state.prune(std::time::Instant::now());
+    let pending = state
+        .pending
+        .remove(&digest(transaction))
+        .ok_or(NativeOAuthError::InvalidGrant)?;
+    let mut redirect = Url::parse(&pending.request.redirect_uri)
+        .map_err(|_| NativeOAuthError::InvalidGrant)?;
+    redirect
+        .query_pairs_mut()
+        .append_pair("error", "access_denied")
+        .append_pair("state", &pending.request.state);
+    sensitive_location(redirect.as_str()).ok_or(NativeOAuthError::InvalidGrant)
+}
+
 fn requested_authority<C>(
     store: &NativeOAuthStore<C>,
     transaction: &str,
@@ -650,7 +674,8 @@ async fn consent_decision<C: Send + Sync + 'static>(
     };
     let (transaction, result) = match decision {
         BrowserConsentDecision::Denied { transaction } => {
-            (transaction, Err(NativeOAuthError::InvalidGrant))
+            let result = deny_authorization(&state.native, transaction.expose_secret());
+            (transaction, result)
         }
         BrowserConsentDecision::Approved(request) => {
             let transaction = request.transaction;
@@ -1211,6 +1236,23 @@ mod tests {
                 assert!(native
                     .exchange_code("fixture", REDIRECT, RESOURCE, &pairs["code"], VERIFIER)
                     .is_err());
+            } else if correct_nonce && explicit {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let location = &response.headers()[LOCATION];
+                assert!(location.is_sensitive());
+                let mut url = Url::parse(location.to_str().expect("redirect"))
+                    .expect("redirect URL");
+                let pairs: std::collections::BTreeMap<_, _> =
+                    url.query_pairs().into_owned().collect();
+                assert_eq!(pairs.len(), 2);
+                assert_eq!(pairs["state"], "original-client-state");
+                assert_eq!(pairs["error"], "access_denied");
+                url.set_query(None);
+                assert_eq!(url.as_str(), REDIRECT);
+                let state = native.state.lock().expect("state");
+                assert!(state.pending.is_empty());
+                assert!(state.codes.is_empty());
+                assert!(state.grants.is_empty());
             } else {
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST);
                 assert!(!response.headers().contains_key(LOCATION));
