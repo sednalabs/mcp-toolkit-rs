@@ -146,6 +146,8 @@ pub enum UpstreamOAuthError {
     MissingIdentityToken,
     #[error("OAuth grant is missing requested scopes: {0:?}")]
     MissingRequestedScopes(Vec<String>),
+    #[error("OAuth token response violates strict access-token policy")]
+    InvalidStrictTokenResponse,
     #[error("OAuth loopback callback timed out")]
     CallbackTimeout,
     #[error("OAuth authorization transaction expired")]
@@ -865,8 +867,24 @@ impl RefreshTokenProvider {
         }
 
         let refresh_token = self.current_refresh_token.read().await.clone();
+        let started = Instant::now();
         let token_set =
             refresh_access_token_with_token(&self.http, &self.config, &refresh_token).await?;
+        let strict_deadline = self
+            .config
+            .strict_max_access_ttl
+            .map(|max_ttl| {
+                let ttl = validate_strict_access_token_response(
+                    &token_set,
+                    self.config.expected_response_scopes(),
+                    max_ttl,
+                )?;
+                started
+                    .checked_add(ttl)
+                    .filter(|deadline| *deadline > Instant::now())
+                    .ok_or(UpstreamOAuthError::InvalidStrictTokenResponse)
+            })
+            .transpose()?;
         let granted_scopes = granted_scopes_from_token_set(
             self.config.expected_response_scopes(),
             token_set.scope.as_deref(),
@@ -899,6 +917,13 @@ impl RefreshTokenProvider {
             .and_then(|expires| Duration::from_secs(expires).checked_sub(ACCESS_TOKEN_REFRESH_SKEW))
             .and_then(|duration| now.checked_add(duration))
             .unwrap_or(now);
+        let refresh_after = strict_deadline.map_or(refresh_after, |deadline| {
+            refresh_after.min(
+                deadline
+                    .checked_sub(ACCESS_TOKEN_REFRESH_SKEW)
+                    .unwrap_or(now),
+            )
+        });
         *writer = Some(CachedAccessToken {
             value: access_token.clone(),
             refresh_after,
@@ -920,6 +945,7 @@ pub struct OAuthRefreshConfig {
     refresh_token: SecretString,
     scopes: Vec<String>,
     refresh_request_scopes: Vec<String>,
+    strict_max_access_ttl: Option<Duration>,
 }
 
 impl fmt::Debug for OAuthRefreshConfig {
@@ -962,6 +988,7 @@ impl OAuthRefreshConfig {
             refresh_token,
             scopes,
             refresh_request_scopes: Vec::new(),
+            strict_max_access_ttl: None,
         })
     }
 
@@ -1016,6 +1043,19 @@ impl OAuthRefreshConfig {
         Ok(self)
     }
 
+    /// Require explicit exact scopes, Bearer token type and bounded positive
+    /// access-token lifetime on every refresh response.
+    ///
+    /// # Security
+    /// Use for hosted grants that cannot accept implicit or expanded authority.
+    /// This does not persist or revoke refresh tokens, or qualify distributed
+    /// grant custody. A zero maximum rejects every response.
+    #[must_use]
+    pub fn with_strict_access_token_response(mut self, max_ttl: Duration) -> Self {
+        self.strict_max_access_ttl = Some(max_ttl);
+        self
+    }
+
     fn expected_response_scopes(&self) -> &[String] {
         if self.refresh_request_scopes.is_empty() {
             &self.scopes
@@ -1059,6 +1099,56 @@ impl fmt::Debug for OAuthTokenSet {
             .field("refresh_token_expires_in", &self.refresh_token_expires_in)
             .finish()
     }
+}
+
+/// Validate explicit, exact scope and bounded Bearer access-token authority.
+///
+/// Returns the admitted lifetime; callers must bound it from the start of the
+/// exchange rather than extending the lifetime while processing the response.
+///
+/// # Errors
+/// Rejects missing, narrower or expanded scopes, non-Bearer or malformed
+/// access tokens, absent/zero/excessive lifetime and malformed rotation tokens.
+/// Errors never contain provider credentials or unexpected scope values.
+pub fn validate_strict_access_token_response(
+    tokens: &OAuthTokenSet,
+    expected_scopes: &[String],
+    max_ttl: Duration,
+) -> Result<Duration, UpstreamOAuthError> {
+    let expected: std::collections::BTreeSet<_> =
+        expected_scopes.iter().map(String::as_str).collect();
+    let granted: std::collections::BTreeSet<_> = tokens
+        .scope
+        .as_deref()
+        .ok_or(UpstreamOAuthError::InvalidStrictTokenResponse)?
+        .split_whitespace()
+        .collect();
+    let valid_secret = |token: &SecretString| {
+        !token.is_empty()
+            && token
+                .expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_graphic())
+    };
+    if expected.is_empty()
+        || granted != expected
+        || !tokens
+            .token_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
+        || !tokens.access_token.as_ref().is_some_and(valid_secret)
+        || tokens
+            .refresh_token
+            .as_ref()
+            .is_some_and(|token| !valid_secret(token))
+    {
+        return Err(UpstreamOAuthError::InvalidStrictTokenResponse);
+    }
+    tokens
+        .expires_in
+        .map(Duration::from_secs)
+        .filter(|ttl| !ttl.is_zero() && *ttl <= max_ttl)
+        .ok_or(UpstreamOAuthError::InvalidStrictTokenResponse)
 }
 
 fn non_empty_secret(value: Option<String>) -> Option<SecretString> {
@@ -4041,6 +4131,98 @@ mod tests {
         assert_eq!(second.expose_secret(), "access-two");
         assert!(bodies[0].contains("refresh_token=refresh-secret"));
         assert!(bodies[1].contains("refresh_token=refresh-rotated"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn strict_refresh_rejects_expanded_authority_before_rotation_or_cache() {
+        let (endpoint, requests) = spawn_token_endpoint_sequence(vec![
+            r#"{"access_token":"bad-access","refresh_token":"bad-rotation","expires_in":300,"token_type":"Bearer","scope":"scope-a elevated"}"#.to_string(),
+            r#"{"access_token":"good-access","refresh_token":"good-rotation","expires_in":300,"token_type":"Bearer","scope":"scope-a"}"#.to_string(),
+        ]);
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "client-id",
+            None,
+            GOOGLE_AUTH_ENDPOINT,
+            endpoint,
+        )
+        .expect("client config");
+        let config = OAuthRefreshConfig::new(
+            client,
+            SecretString::new("refresh-secret"),
+            vec!["scope-a".to_string()],
+        )
+        .expect("refresh config")
+        .with_strict_access_token_response(Duration::from_secs(3600));
+        let provider = RefreshTokenProvider::new(config).expect("provider");
+        assert!(matches!(
+            provider.access_token().await,
+            Err(UpstreamOAuthError::InvalidStrictTokenResponse)
+        ));
+        assert!(provider.replacement_refresh_token().await.is_none());
+        assert_eq!(
+            provider
+                .access_token()
+                .await
+                .expect("valid retry")
+                .expose_secret(),
+            "good-access"
+        );
+        assert_eq!(
+            provider
+                .access_token()
+                .await
+                .expect("cached")
+                .expose_secret(),
+            "good-access"
+        );
+        let replacement = provider
+            .take_replacement_refresh_token()
+            .await
+            .expect("accepted rotation");
+        assert_eq!(replacement.refresh_token.expose_secret(), "good-rotation");
+        let bodies = requests.lock().expect("requests");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies
+            .iter()
+            .all(|body| body.contains("refresh_token=refresh-secret")));
+    }
+
+    #[test]
+    fn strict_access_response_requires_explicit_bounded_bearer_authority() {
+        let scopes = vec!["scope-a".to_owned()];
+        let max_ttl = Duration::from_secs(3600);
+        let valid = OAuthTokenSet {
+            access_token: Some(SecretString::new("fixture-access")),
+            refresh_token: None,
+            expires_in: Some(300),
+            scope: Some("scope-a".to_owned()),
+            token_type: Some("Bearer".to_owned()),
+            refresh_token_expires_in: None,
+        };
+        assert_eq!(
+            validate_strict_access_token_response(&valid, &scopes, max_ttl)
+                .expect("valid authority"),
+            Duration::from_secs(300)
+        );
+        for scope in [None, Some(""), Some("scope-b"), Some("scope-a elevated")] {
+            let mut invalid = valid.clone();
+            invalid.scope = scope.map(str::to_owned);
+            assert!(validate_strict_access_token_response(&invalid, &scopes, max_ttl).is_err());
+        }
+        for ttl in [None, Some(0), Some(3601), Some(u64::MAX)] {
+            let mut invalid = valid.clone();
+            invalid.expires_in = ttl;
+            assert!(validate_strict_access_token_response(&invalid, &scopes, max_ttl).is_err());
+        }
+        let mut invalid = valid.clone();
+        invalid.token_type = Some("DPoP".to_owned());
+        assert!(validate_strict_access_token_response(&invalid, &scopes, max_ttl).is_err());
+        let mut invalid = valid.clone();
+        invalid.access_token = Some(SecretString::new("bad token"));
+        assert!(validate_strict_access_token_response(&invalid, &scopes, max_ttl).is_err());
+        let mut invalid = valid;
+        invalid.refresh_token = Some(SecretString::new("bad rotation"));
+        assert!(validate_strict_access_token_response(&invalid, &scopes, max_ttl).is_err());
     }
 
     #[tokio::test(flavor = "current_thread")]
