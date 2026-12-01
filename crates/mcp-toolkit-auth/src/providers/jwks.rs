@@ -437,6 +437,59 @@ impl OidcIdentityVerifier {
         })
     }
 
+    // Seed only the test cache, never an alternate production verification path.
+    #[cfg(test)]
+    pub(crate) fn signed_browser_fixture(issuer: &str, client_id: &str) -> Self {
+        let verifier = Self::new(issuer, client_id, "https://provider.example/jwks")
+            .expect("fixture verifier");
+        let set = serde_json::from_value(serde_json::json!({
+            "keys": [{
+                "kty": "RSA", "kid": "fixture", "alg": "RS256", "use": "sig",
+                "key_ops": ["verify"], "e": "AQAB",
+                "n": "24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw"
+            }]
+        }))
+        .expect("fixture JWKS");
+        let now = Instant::now();
+        *verifier.keys.state.write().expect("fixture cache") = JwksState {
+            fetched_at: Some(now),
+            set: Some(set),
+            next_refresh_at: Some(now + Duration::from_secs(300)),
+        };
+        verifier
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sign_browser_fixture(issuer: &str, client_id: &str, nonce: &str) -> String {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+        use base64::Engine;
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        use sha2::{Digest, Sha256};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let pem = STANDARD
+            .decode(tests::OIDC_RSA_FIXTURE)
+            .expect("fixture PEM");
+        let signing = EncodingKey::from_rsa_pem(&pem).expect("fixture signing key");
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("fixture".to_owned());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("fixture clock")
+            .as_secs();
+        let hash = Sha256::digest(b"offline-fixture-token");
+        encode(
+            &header,
+            &serde_json::json!({
+                "iss": issuer, "aud": client_id, "sub": "signed-fixture-subject",
+                "nonce": nonce, "iat": now, "exp": now + 120,
+                "at_hash": URL_SAFE_NO_PAD.encode(&hash[..16])
+            }),
+            &signing,
+        )
+        .expect("sign fixture")
+    }
+
     /// Consume the exact code exchange and verify its signed identity token.
     ///
     /// # Errors
@@ -608,7 +661,7 @@ mod tests {
     }
 
     // Disposable, locally generated RSA signing fixture; never used outside tests.
-    const OIDC_RSA_FIXTURE: &str = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRRGJpeXFLU1B0SzZkZ0oKdnhBZ042ajlyZGJNdk5RSE15bGRDbUJ3aDBIaEx3d3J2dDE5U2U5V1BLeHR1bkFudjdXc3gvZTBCTzNjNlZTcwpRcXVTMC9JMmxYek83c2FrQ1haSUlzSm54cXU1eFczV2ZNRy92TnVXN1BiRTA0STNkK1ZESkNlalJtY3VKVmdMCi9JMktvVXZ2YTBiUnZkb3J3ZGlhTmc1cVRUNVM2TDkzbVZGelBMRTN6bXJQU1dtd215bDNEcEtLN0taaWdXZk0KbHVEbWs0bkcvclNnaEdCcUpkZmFyZ0JKY2JjeDg1MzQ1U2U4YTZiZzFIamsrN05vRzFKUlNqd292eWg3VjhJZgpTcE82Wks4VVRhME9aRXJVelVZMUJZbDlXTytlSXpMYXdBK1JkcEUzZ1NKRVdrNGI4Q0dJMEhtT2lFR2IzbDZXClcrV2dKUklUQWdNQkFBRUNnZ0VBSWw3bnZUZzVkZkY2a1RxNGdoVmt0TGtiWGZpWlhlVXh3OFN2bmlrTUh5a2kKblNpbnByUHdCSTdCZjA1SEVtOVk0eUROVkFGMDRjeDZlcHVDSHAyNjdRdTdPMFJnNmVaOHFPOTBMYjRKNkM2KwpDRUhiZ3JLYVV2SEI4bStiUFNiZFNDL1NzQ1VDQmY5SHM3SUplM0RPekJWVFJERkJCTyszV0VhVlBDbUtxU2VkCkRXQ3VodHdTSDNLWWgvQUlFY29zZDQ4YjYvamROVFVvS3lORTdEVTZJS0V6YjlFQ2xrSW9YUDc3dTdVWjN2OHMKbzZUeE5SZDFjSkZDM2NNcUJzSnZnNndCZWNxRlBlc2UvUkIza0VFWnkzYjJBU2NmRkV0SlVpT01jampHcUhKaQowUDMzc0N4Tlg1M09SWGlQNlZYR3NqNy9UNkFCSkRKSVEwM3BkYStwNVFLQmdRRDhlYUJ1RnN5S3c0eEFPV2puCkJNZkpsYnJiNk5mQ1RSc041NlQxSlpwdDFqamhXc01zVEpSdHRUTWpjcEU1My9lRjNvYW5KWVZmTjBHQnlEbXMKc0Rrb1VYR3pqOWJxQTJzUU5SWnNnWEUzTlJ0akhSQWtLcGVKSkhrYjZRMlYxUUg4YXg2bnZuSVNqUmdQbFNKdAp3cStDLzlTQjNQUGVlL0RWT3pFa3YyRXkxd0tCZ1FEZW05YTdsN0NXRkdWZFBrR2VkMzFGWVhiajlGQUEzTlROCnF0TFNneTIwbkM5dnZCZ0RvaWk4QXJDVm51VTluMWJ2MVNwNGtqRXdvTURMR1RLUFZhQytqLzJaTzJ1cTdtNmYKNy9LYnQzZjI1QkoxNjM3UnpRREtPVk5mSW1FNk1UdGhLTHp1SUlwRmxxUUd2ek1FbmdaWWc1eGUvY2kvamVpMQpwbW9ZMmk3dkpRS0JnRUZMWHo4NWJEcXk2Zkd1SjBBZnoxK0Y5cVpxNkduYXNSVitnLzNXZE1MVk5TNnEzM0QwCmVTcUtReWgydDdKRkJ1bTdMQTNNT1Zydm1tUnJHT2RkUjlyeWZUcFlCOWZMZklQYmh1b1c2K1hBT1UzL3RTMzEKU2UxdzNsVm1oMW5wbGJMbkxTMXFwbXUveTZvMEFveHFYaU85OEFLSjF4UUI3NzNscWdiNzY3SlBBb0dCQUtibgpMd1B0d3A5ejRXQWMyblFtNE16Uk82UEVQT3U0cHZFaEgvcG9FaSsxWHJlbXpsYURFWW1OZHJwbnJUY2JyY0lhCkVFTGdVWE5GUStmREY2NXlKQmhjdTJaVkwrK3ozMHVaUzB4SExmSDFwSVczTUptNjI5bkRTMmdyemJ3a3g0R2MKV3JNcndLQldSdHNzSmVOVFhDeW5XT203Mi9VTFFDeFovbmh0dGZ6bEFvR0FOM3pSamMxakM1SDNDNWdzWEdpOQplOVdoM29yTjQrYjNkSXNibnRKTDhZUTloWFFSMms2SkxpQUdSQ055RWVDRFZER0xFL211V0RWd2p3blB4TDN1CkI5anllRnV4cEZUWDhVNk5TLy9TZUx0WGt0U3prOVIxOGZBSnVrVG8xbUJYNWdWb3ZOZXVPbHVsd0UxMmpoZlkKTWxVZzVYbzJEK1Y2eG44RjFpL0d1OTQ9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K";
+    pub(super) const OIDC_RSA_FIXTURE: &str = "LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2UUlCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktjd2dnU2pBZ0VBQW9JQkFRRGJpeXFLU1B0SzZkZ0oKdnhBZ042ajlyZGJNdk5RSE15bGRDbUJ3aDBIaEx3d3J2dDE5U2U5V1BLeHR1bkFudjdXc3gvZTBCTzNjNlZTcwpRcXVTMC9JMmxYek83c2FrQ1haSUlzSm54cXU1eFczV2ZNRy92TnVXN1BiRTA0STNkK1ZESkNlalJtY3VKVmdMCi9JMktvVXZ2YTBiUnZkb3J3ZGlhTmc1cVRUNVM2TDkzbVZGelBMRTN6bXJQU1dtd215bDNEcEtLN0taaWdXZk0KbHVEbWs0bkcvclNnaEdCcUpkZmFyZ0JKY2JjeDg1MzQ1U2U4YTZiZzFIamsrN05vRzFKUlNqd292eWg3VjhJZgpTcE82Wks4VVRhME9aRXJVelVZMUJZbDlXTytlSXpMYXdBK1JkcEUzZ1NKRVdrNGI4Q0dJMEhtT2lFR2IzbDZXClcrV2dKUklUQWdNQkFBRUNnZ0VBSWw3bnZUZzVkZkY2a1RxNGdoVmt0TGtiWGZpWlhlVXh3OFN2bmlrTUh5a2kKblNpbnByUHdCSTdCZjA1SEVtOVk0eUROVkFGMDRjeDZlcHVDSHAyNjdRdTdPMFJnNmVaOHFPOTBMYjRKNkM2KwpDRUhiZ3JLYVV2SEI4bStiUFNiZFNDL1NzQ1VDQmY5SHM3SUplM0RPekJWVFJERkJCTyszV0VhVlBDbUtxU2VkCkRXQ3VodHdTSDNLWWgvQUlFY29zZDQ4YjYvamROVFVvS3lORTdEVTZJS0V6YjlFQ2xrSW9YUDc3dTdVWjN2OHMKbzZUeE5SZDFjSkZDM2NNcUJzSnZnNndCZWNxRlBlc2UvUkIza0VFWnkzYjJBU2NmRkV0SlVpT01jampHcUhKaQowUDMzc0N4Tlg1M09SWGlQNlZYR3NqNy9UNkFCSkRKSVEwM3BkYStwNVFLQmdRRDhlYUJ1RnN5S3c0eEFPV2puCkJNZkpsYnJiNk5mQ1RSc041NlQxSlpwdDFqamhXc01zVEpSdHRUTWpjcEU1My9lRjNvYW5KWVZmTjBHQnlEbXMKc0Rrb1VYR3pqOWJxQTJzUU5SWnNnWEUzTlJ0akhSQWtLcGVKSkhrYjZRMlYxUUg4YXg2bnZuSVNqUmdQbFNKdAp3cStDLzlTQjNQUGVlL0RWT3pFa3YyRXkxd0tCZ1FEZW05YTdsN0NXRkdWZFBrR2VkMzFGWVhiajlGQUEzTlROCnF0TFNneTIwbkM5dnZCZ0RvaWk4QXJDVm51VTluMWJ2MVNwNGtqRXdvTURMR1RLUFZhQytqLzJaTzJ1cTdtNmYKNy9LYnQzZjI1QkoxNjM3UnpRREtPVk5mSW1FNk1UdGhLTHp1SUlwRmxxUUd2ek1FbmdaWWc1eGUvY2kvamVpMQpwbW9ZMmk3dkpRS0JnRUZMWHo4NWJEcXk2Zkd1SjBBZnoxK0Y5cVpxNkduYXNSVitnLzNXZE1MVk5TNnEzM0QwCmVTcUtReWgydDdKRkJ1bTdMQTNNT1Zydm1tUnJHT2RkUjlyeWZUcFlCOWZMZklQYmh1b1c2K1hBT1UzL3RTMzEKU2UxdzNsVm1oMW5wbGJMbkxTMXFwbXUveTZvMEFveHFYaU85OEFLSjF4UUI3NzNscWdiNzY3SlBBb0dCQUtibgpMd1B0d3A5ejRXQWMyblFtNE16Uk82UEVQT3U0cHZFaEgvcG9FaSsxWHJlbXpsYURFWW1OZHJwbnJUY2JyY0lhCkVFTGdVWE5GUStmREY2NXlKQmhjdTJaVkwrK3ozMHVaUzB4SExmSDFwSVczTUptNjI5bkRTMmdyemJ3a3g0R2MKV3JNcndLQldSdHNzSmVOVFhDeW5XT203Mi9VTFFDeFovbmh0dGZ6bEFvR0FOM3pSamMxakM1SDNDNWdzWEdpOQplOVdoM29yTjQrYjNkSXNibnRKTDhZUTloWFFSMms2SkxpQUdSQ055RWVDRFZER0xFL211V0RWd2p3blB4TDN1CkI5anllRnV4cEZUWDhVNk5TLy9TZUx0WGt0U3prOVIxOGZBSnVrVG8xbUJYNWdWb3ZOZXVPbHVsd0UxMmpoZlkKTWxVZzVYbzJEK1Y2eG44RjFpL0d1OTQ9Ci0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0K";
 
     #[tokio::test]
     async fn oidc_verification_binds_signed_identity_to_exchange() {
