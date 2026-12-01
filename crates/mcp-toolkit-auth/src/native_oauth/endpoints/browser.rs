@@ -518,6 +518,7 @@ mod tests {
     struct OidcFixtureLogin {
         client: OAuthClientConfig,
         prepare_oidc: bool,
+        approve: bool,
         consents: AtomicUsize,
     }
 
@@ -542,12 +543,33 @@ mod tests {
         async fn consent(
             &self,
             _transaction: &SecretString,
-            _client_id: &str,
-            _requested_scopes: &BTreeSet<String>,
-            _exchange: VerifiedOidcExchange,
+            client_id: &str,
+            requested_scopes: &BTreeSet<String>,
+            exchange: VerifiedOidcExchange,
         ) -> Result<ApprovedOidcLogin<String>, NativeOAuthError> {
             self.consents.fetch_add(1, Ordering::SeqCst);
-            Err(NativeOAuthError::InvalidGrant)
+            assert_eq!(client_id, "fixture");
+            assert_eq!(requested_scopes, &BTreeSet::from(["read".to_owned()]));
+            assert_eq!(
+                exchange.identity(),
+                (PROVIDER_ISSUER, "signed-fixture-subject")
+            );
+            let (_, _, tokens) = exchange.into_parts();
+            assert_eq!(tokens.scope.as_deref(), Some("openid provider.read"));
+            assert_eq!(
+                tokens
+                    .access_token
+                    .as_ref()
+                    .map(SecretString::expose_secret),
+                Some("offline-fixture-token")
+            );
+            if !self.approve {
+                return Err(NativeOAuthError::InvalidGrant);
+            }
+            Ok(ApprovedOidcLogin {
+                approved_scopes: requested_scopes.clone(),
+                credentials: Arc::new("signed-fixture-credentials".to_owned()),
+            })
         }
     }
 
@@ -600,7 +622,7 @@ mod tests {
         response
     }
 
-    async fn start(router: &Router) -> (String, String) {
+    async fn start_with_nonce(router: &Router) -> (String, String, Option<String>) {
         let fields = query(&[
             ("response_type", "code"),
             ("client_id", "fixture"),
@@ -630,6 +652,15 @@ mod tests {
             .next()
             .expect("cookie pair")
             .to_owned();
+        let nonce = url
+            .query_pairs()
+            .find(|(key, _)| key == "nonce")
+            .map(|(_, value)| value.into_owned());
+        (state, cookie, nonce)
+    }
+
+    async fn start(router: &Router) -> (String, String) {
+        let (state, cookie, _) = start_with_nonce(router).await;
         (state, cookie)
     }
 
@@ -676,6 +707,7 @@ mod tests {
                 )
                 .expect("offline provider"),
                 prepare_oidc,
+                approve: false,
                 consents: AtomicUsize::new(0),
             });
             let router = oidc_browser_router(
@@ -710,6 +742,121 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
             assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_oidc_browser_binds_nonce_consent_and_local_code() {
+        for (correct_nonce, approve) in [(false, true), (true, false), (true, true)] {
+            let nonce = Arc::new(std::sync::Mutex::new(String::new()));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let provider_nonce = Arc::clone(&nonce);
+            let provider_calls = Arc::clone(&calls);
+            let provider = Router::new().route(
+                "/token",
+                post(move || async move {
+                    provider_calls.fetch_add(1, Ordering::SeqCst);
+                    let nonce = provider_nonce.lock().expect("fixture nonce").clone();
+                    let signed = OidcIdentityVerifier::sign_browser_fixture(
+                        PROVIDER_ISSUER,
+                        "upstream-fixture",
+                        &nonce,
+                    );
+                    Json(serde_json::json!({
+                        "access_token": "offline-fixture-token",
+                        "token_type": "Bearer",
+                        "scope": "openid provider.read",
+                        "expires_in": 60,
+                        "id_token": signed
+                    }))
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("loopback");
+            let token_url = format!(
+                "http://{}/token",
+                listener.local_addr().expect("bound address")
+            );
+            let server = tokio::spawn(async move {
+                axum::serve(listener, provider)
+                    .await
+                    .expect("fixture server");
+            });
+            let (native, pending) = fixture();
+            let login = Arc::new(OidcFixtureLogin {
+                client: OAuthClientConfig::new_allow_insecure_loopback(
+                    "upstream-fixture",
+                    None,
+                    PROVIDER,
+                    token_url,
+                )
+                .expect("offline provider"),
+                prepare_oidc: true,
+                approve,
+                consents: AtomicUsize::new(0),
+            });
+            // Only the trusted key cache is seeded. All signature, claim,
+            // nonce, exchange and route checks are the production code.
+            let verifier =
+                OidcIdentityVerifier::signed_browser_fixture(PROVIDER_ISSUER, "upstream-fixture");
+            let router = browser_router_inner(
+                Arc::clone(&native),
+                pending,
+                LoginMode::Oidc {
+                    login: login.clone(),
+                    verifier: Arc::new(verifier),
+                },
+                PROVIDER,
+                PROVIDER_ISSUER,
+            )
+            .expect("router");
+            let (state, cookie, expected_nonce) = start_with_nonce(&router).await;
+            let expected_nonce = expected_nonce.expect("OIDC nonce");
+            *nonce.lock().expect("fixture nonce") = if correct_nonce {
+                expected_nonce
+            } else {
+                "wrong-fixture-nonce".to_owned()
+            };
+            let callback = format!(
+                "{CALLBACK_PATH}?{}",
+                query(&[("state", &state), ("code", "offline-code")])
+            );
+            let response = send(&router, &callback, Some(&cookie)).await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                login.consents.load(Ordering::SeqCst),
+                usize::from(correct_nonce)
+            );
+            if correct_nonce && approve {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let location = response.headers()[LOCATION].to_str().expect("redirect");
+                assert!(!location.contains("offline-fixture-token"));
+                let url = Url::parse(location).expect("redirect URL");
+                let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+                assert_eq!(pairs["state"], "original-client-state");
+                let tokens = native
+                    .exchange_code("fixture", REDIRECT, RESOURCE, &pairs["code"], VERIFIER)
+                    .expect("local code");
+                let grant = native
+                    .verified_grant(tokens.access_token.expose_secret())
+                    .expect("verified grant");
+                assert_eq!(grant.subject, "signed-fixture-subject");
+                assert_eq!(grant.credentials.as_str(), "signed-fixture-credentials");
+                assert!(native
+                    .exchange_code("fixture", REDIRECT, RESOURCE, &pairs["code"], VERIFIER)
+                    .is_err());
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert!(!response.headers().contains_key(LOCATION));
+                assert!(native.state.lock().expect("state").codes.is_empty());
+            }
+            assert_eq!(
+                send(&router, &callback, Some(&cookie)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
             server.abort();
         }
     }
