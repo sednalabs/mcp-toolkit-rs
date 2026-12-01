@@ -515,7 +515,7 @@ impl PendingOAuthStore {
     }
 }
 
-fn browser_cookie_header(
+pub(crate) fn browser_cookie_header(
     name: &str,
     value: &str,
     max_age: u64,
@@ -528,7 +528,7 @@ fn browser_cookie_header(
     Ok(header)
 }
 
-fn extract_browser_cookie<'a>(
+pub(crate) fn extract_browser_cookie<'a>(
     headers: &'a HeaderMap,
     name: &str,
 ) -> Result<&'a str, PendingOAuthStoreError> {
