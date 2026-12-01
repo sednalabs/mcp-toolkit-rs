@@ -10,7 +10,9 @@ use std::{
 
 use http::{HeaderMap, HeaderValue};
 
-use super::{digest, fresh_secret, valid_scope, valid_secret, valid_text, valid_url, NativeOAuthError};
+use super::{
+    digest, fresh_secret, valid_scope, valid_secret, valid_text, valid_url, NativeOAuthError,
+};
 use crate::upstream_oauth::{
     pending_store::{browser_cookie_header, extract_browser_cookie},
     SecretString,
@@ -97,7 +99,10 @@ impl<T> BrowserConsentStore<T> {
         {
             return Err(NativeOAuthError::InvalidRequest);
         }
-        let mut entries = self.entries.lock().map_err(|_| NativeOAuthError::Unavailable)?;
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| NativeOAuthError::Unavailable)?;
         let now = Instant::now();
         entries.retain(|_, entry| now < entry.expires);
         if entries.len() >= self.max_pending {
@@ -150,18 +155,24 @@ impl<T> BrowserConsentStore<T> {
         }
         let key = digest(handle);
         let name = format!("{COOKIE_PREFIX}{key}");
-        let browser = extract_browser_cookie(headers, &name)
-            .map_err(|_| NativeOAuthError::InvalidGrant)?;
+        let browser =
+            extract_browser_cookie(headers, &name).map_err(|_| NativeOAuthError::InvalidGrant)?;
         if !valid_secret(browser) {
             return Err(NativeOAuthError::InvalidGrant);
         }
         let browser_digest = digest(browser);
-        let clear = browser_cookie_header(&name, "", 0)
+        let clear =
+            browser_cookie_header(&name, "", 0).map_err(|_| NativeOAuthError::Unavailable)?;
+        let mut entries = self
+            .entries
+            .lock()
             .map_err(|_| NativeOAuthError::Unavailable)?;
-        let mut entries = self.entries.lock().map_err(|_| NativeOAuthError::Unavailable)?;
         let now = Instant::now();
         entries.retain(|_, entry| now < entry.expires);
-        if !entries.get(&key).is_some_and(|entry| entry.browser_digest == browser_digest) {
+        if !entries
+            .get(&key)
+            .is_some_and(|entry| entry.browser_digest == browser_digest)
+        {
             return Err(NativeOAuthError::InvalidGrant);
         }
         let entry = entries.remove(&key).ok_or(NativeOAuthError::InvalidGrant)?;
@@ -193,7 +204,13 @@ mod tests {
     }
 
     fn headers(challenge: &BrowserConsentChallenge) -> HeaderMap {
-        let pair = challenge.cookie.to_str().unwrap().split(';').next().unwrap();
+        let pair = challenge
+            .cookie
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(COOKIE, HeaderValue::from_str(pair).unwrap());
         headers
@@ -205,7 +222,11 @@ mod tests {
         let a = store.stage(request("a")).unwrap();
         let b = store.stage(request("b")).unwrap();
         assert!(a.cookie.is_sensitive());
-        assert!(a.cookie.to_str().unwrap().contains("Secure; HttpOnly; SameSite=Lax"));
+        assert!(a
+            .cookie
+            .to_str()
+            .unwrap()
+            .contains("Secure; HttpOnly; SameSite=Lax"));
         let handle = a.handle.expose_secret();
         assert!(store.decide(handle, &HeaderMap::new(), true).is_err());
         assert!(store.decide(handle, &headers(&b), true).is_err());
@@ -224,9 +245,13 @@ mod tests {
         assert!(clear.is_sensitive());
         assert!(clear.to_str().unwrap().contains("Max-Age=0"));
         assert!(store.decide(handle, &headers(&a), true).is_err());
-        let (decision, _) = store.decide(b.handle.expose_secret(), &headers(&b), false).unwrap();
+        let (decision, _) = store
+            .decide(b.handle.expose_secret(), &headers(&b), false)
+            .unwrap();
         assert!(matches!(decision, BrowserConsentDecision::Denied { .. }));
-        assert!(store.decide(b.handle.expose_secret(), &headers(&b), true).is_err());
+        assert!(store
+            .decide(b.handle.expose_secret(), &headers(&b), true)
+            .is_err());
     }
 
     #[test]
@@ -234,13 +259,20 @@ mod tests {
         assert!(BrowserConsentStore::<String>::new(0, Duration::from_secs(60)).is_err());
         let store = BrowserConsentStore::new(1, Duration::from_secs(60)).unwrap();
         let challenge = store.stage(request("a")).unwrap();
-        assert!(matches!(store.stage(request("b")), Err(NativeOAuthError::Capacity)));
+        assert!(matches!(
+            store.stage(request("b")),
+            Err(NativeOAuthError::Capacity)
+        ));
         let restart = BrowserConsentStore::<String>::new(1, Duration::from_secs(60)).unwrap();
-        assert!(restart.decide(challenge.handle.expose_secret(), &headers(&challenge), true).is_err());
+        assert!(restart
+            .decide(challenge.handle.expose_secret(), &headers(&challenge), true)
+            .is_err());
         for entry in store.entries.lock().unwrap().values_mut() {
             entry.expires = Instant::now();
         }
-        assert!(store.decide(challenge.handle.expose_secret(), &headers(&challenge), true).is_err());
+        assert!(store
+            .decide(challenge.handle.expose_secret(), &headers(&challenge), true)
+            .is_err());
         assert!(store.stage(request("b")).is_ok());
     }
 }
