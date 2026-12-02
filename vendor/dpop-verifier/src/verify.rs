@@ -370,14 +370,13 @@ impl DpopVerifier {
             #[cfg(feature = "eddsa")]
             ("EdDSA", Jwk::OkpEd25519 { kty, crv, x }) if kty == "OKP" && crv == "Ed25519" => {
                 use ed25519_dalek::{Signature as EdSig, VerifyingKey as EdVk};
-                use signature::Verifier as _;
 
                 if token.signature_bytes.len() != ED25519_SIGNATURE_LENGTH {
                     return Err(DpopError::InvalidSignature);
                 }
 
                 let verifying_key: EdVk = crate::jwk::verifying_key_from_okp_ed25519(x)?;
-                let signature = EdSig::from_slice(&token.signature_bytes)
+                let signature = EdSig::try_from(token.signature_bytes.as_slice())
                     .map_err(|_| DpopError::InvalidSignature)?;
                 verifying_key
                     .verify(token.signing_input.as_bytes(), &signature)
@@ -1760,12 +1759,10 @@ mod tests {
     #[cfg(feature = "eddsa")]
     mod eddsa_tests {
         use super::*;
-        use ed25519_dalek::Signer;
         use ed25519_dalek::{Signature as EdSig, SigningKey as EdSk, VerifyingKey as EdVk};
-        use rand_core::OsRng;
 
         fn gen_ed25519() -> (EdSk, String) {
-            let sk = EdSk::generate(&mut OsRng);
+            let sk = EdSk::from_bytes(&[7; 32]);
             let vk = EdVk::from(&sk);
             let x_b64 = B64.encode(vk.as_bytes()); // 32-byte public key
             (sk, x_b64)
@@ -1777,9 +1774,35 @@ mod tests {
             let h_b64 = B64.encode(h);
             let p_b64 = B64.encode(p);
             let signing_input = format!("{h_b64}.{p_b64}");
-            let sig: EdSig = sk.sign(signing_input.as_bytes());
+            let sig: EdSig = ed25519_dalek::Signer::sign(sk, signing_input.as_bytes());
             let s_b64 = B64.encode(sig.to_bytes());
             format!("{h_b64}.{p_b64}.{s_b64}")
+        }
+
+        #[test]
+        fn rfc8032_empty_message_vector() {
+            // RFC 8032 section 7.1, test 1: independent public verification vector.
+            let key = [
+                0xd7, 0x5a, 0x98, 0x01, 0x82, 0xb1, 0x0a, 0xb7, 
+                0xd5, 0x4b, 0xfe, 0xd3, 0xc9, 0x64, 0x07, 0x3a, 
+                0x0e, 0xe1, 0x72, 0xf3, 0xda, 0xa6, 0x23, 0x25, 
+                0xaf, 0x02, 0x1a, 0x68, 0xf7, 0x07, 0x51, 0x1a,
+            ];
+            let signature = [
+                0xe5, 0x56, 0x43, 0x00, 0xc3, 0x60, 0xac, 0x72, 
+                0x90, 0x86, 0xe2, 0xcc, 0x80, 0x6e, 0x82, 0x8a, 
+                0x84, 0x87, 0x7f, 0x1e, 0xb8, 0xe5, 0xd9, 0x74, 
+                0xd8, 0x73, 0xe0, 0x65, 0x22, 0x49, 0x01, 0x55, 
+                0x5f, 0xb8, 0x82, 0x15, 0x90, 0xa3, 0x3b, 0xac, 
+                0xc6, 0x1e, 0x39, 0x70, 0x1c, 0xf9, 0xb4, 0x6b, 
+                0xd2, 0x5b, 0xf5, 0xf0, 0x59, 0x5b, 0xbe, 0x24, 
+                0x65, 0x51, 0x41, 0x43, 0x8e, 0x7a, 0x10, 0x0b,
+            ];
+            let verifier = crate::jwk::verifying_key_from_okp_ed25519(&B64.encode(key))
+                .expect("RFC 8032 public key");
+            let parsed = EdSig::try_from(signature.as_slice()).expect("RFC 8032 signature");
+            assert!(verifier.verify(b"", &parsed).is_ok());
+            assert!(verifier.verify(b"changed", &parsed).is_err());
         }
 
         #[tokio::test]
