@@ -772,6 +772,8 @@ pub struct RefreshTokenProvider {
     current_refresh_token: RwLock<SecretString>,
     replacement_refresh_token: RwLock<Option<ReplacementRefreshToken>>,
     cached_access_token: RwLock<Option<CachedAccessToken>>,
+    // Updated only while holding the cache writer; bounded grants never use the fast path.
+    refresh_authority_deadline: RwLock<Option<Instant>>,
 }
 
 impl RefreshTokenProvider {
@@ -819,6 +821,7 @@ impl RefreshTokenProvider {
             http,
             current_refresh_token: RwLock::new(config.refresh_token.clone()),
             replacement_refresh_token: RwLock::new(None),
+            refresh_authority_deadline: RwLock::new(config.refresh_authority_deadline),
             config,
             cached_access_token: RwLock::new(None),
         })
@@ -831,7 +834,12 @@ impl RefreshTokenProvider {
     /// secret-safe store before the provider invalidates the previous refresh
     /// token.
     pub async fn replacement_refresh_token(&self) -> Option<ReplacementRefreshToken> {
-        self.replacement_refresh_token.read().await.clone()
+        let _cache = self.cached_access_token.read().await;
+        if self.refresh_authority_expired().await {
+            return None;
+        }
+        let replacement = self.replacement_refresh_token.read().await.clone();
+        replacement
     }
 
     /// Takes the latest provider-issued replacement refresh token.
@@ -842,7 +850,19 @@ impl RefreshTokenProvider {
     /// # Security
     /// Callers must not log or return the exposed token.
     pub async fn take_replacement_refresh_token(&self) -> Option<ReplacementRefreshToken> {
-        self.replacement_refresh_token.write().await.take()
+        let _cache = self.cached_access_token.read().await;
+        if self.refresh_authority_expired().await {
+            return None;
+        }
+        let replacement = self.replacement_refresh_token.write().await.take();
+        replacement
+    }
+
+    async fn refresh_authority_expired(&self) -> bool {
+        self.refresh_authority_deadline
+            .read()
+            .await
+            .is_some_and(|deadline| deadline <= Instant::now())
     }
 
     /// Returns an access token, refreshing and caching it when needed.
@@ -853,13 +873,19 @@ impl RefreshTokenProvider {
     /// # Security
     /// Callers must not log or return the exposed token.
     pub async fn access_token(&self) -> Result<SecretString, UpstreamOAuthError> {
-        if let Some(cached) = self.cached_access_token.read().await.as_ref() {
-            if Instant::now() < cached.refresh_after {
-                return Ok(cached.value.clone());
+        if self.config.refresh_authority_deadline.is_none() {
+            if let Some(cached) = self.cached_access_token.read().await.as_ref() {
+                if Instant::now() < cached.refresh_after {
+                    return Ok(cached.value.clone());
+                }
             }
         }
 
         let mut writer = self.cached_access_token.write().await;
+        if self.refresh_authority_expired().await {
+            *writer = None;
+            return Err(UpstreamOAuthError::InvalidStrictTokenResponse);
+        }
         if let Some(cached) = writer.as_ref() {
             if Instant::now() < cached.refresh_after {
                 return Ok(cached.value.clone());
@@ -885,6 +911,28 @@ impl RefreshTokenProvider {
                     .ok_or(UpstreamOAuthError::InvalidStrictTokenResponse)
             })
             .transpose()?;
+        // A bounded grant may only lose refresh authority, never gain it.
+        // Observe rotation lifetimes from request start, not response receipt.
+        let authority_deadline = {
+            let mut bound = self.refresh_authority_deadline.write().await;
+            if let Some(previous) = *bound {
+                let deadline = token_set
+                    .refresh_token_expires_in
+                    .map_or(previous, |seconds| {
+                        previous.min(
+                            started
+                                .checked_add(Duration::from_secs(seconds))
+                                .unwrap_or(previous),
+                        )
+                    });
+                *bound = Some(deadline);
+                if deadline <= Instant::now() {
+                    *writer = None;
+                    return Err(UpstreamOAuthError::InvalidStrictTokenResponse);
+                }
+            }
+            *bound
+        };
         let granted_scopes = granted_scopes_from_token_set(
             self.config.expected_response_scopes(),
             token_set.scope.as_deref(),
@@ -902,9 +950,14 @@ impl RefreshTokenProvider {
                 refresh_token: replacement.clone(),
                 scopes: granted_scopes,
                 token_type: token_set.token_type.clone(),
-                refresh_token_expires_at_unix_seconds: token_set
-                    .refresh_token_expires_in
-                    .and_then(refresh_expiration_timestamp),
+                refresh_token_expires_at_unix_seconds: match authority_deadline {
+                    Some(deadline) => refresh_expiration_timestamp(
+                        deadline.saturating_duration_since(Instant::now()).as_secs(),
+                    ),
+                    None => token_set
+                        .refresh_token_expires_in
+                        .and_then(refresh_expiration_timestamp),
+                },
             };
             let mut current_refresh_token = self.current_refresh_token.write().await;
             let mut replacement_refresh_token = self.replacement_refresh_token.write().await;
@@ -924,9 +977,14 @@ impl RefreshTokenProvider {
                     .unwrap_or(now),
             )
         });
+        if authority_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            *writer = None;
+            return Err(UpstreamOAuthError::InvalidStrictTokenResponse);
+        }
         *writer = Some(CachedAccessToken {
             value: access_token.clone(),
-            refresh_after,
+            refresh_after: authority_deadline
+                .map_or(refresh_after, |deadline| refresh_after.min(deadline)),
         });
         Ok(access_token)
     }
@@ -946,6 +1004,7 @@ pub struct OAuthRefreshConfig {
     scopes: Vec<String>,
     refresh_request_scopes: Vec<String>,
     strict_max_access_ttl: Option<Duration>,
+    refresh_authority_deadline: Option<Instant>,
 }
 
 impl fmt::Debug for OAuthRefreshConfig {
@@ -989,6 +1048,7 @@ impl OAuthRefreshConfig {
             scopes,
             refresh_request_scopes: Vec::new(),
             strict_max_access_ttl: None,
+            refresh_authority_deadline: None,
         })
     }
 
@@ -1053,6 +1113,17 @@ impl OAuthRefreshConfig {
     #[must_use]
     pub fn with_strict_access_token_response(mut self, max_ttl: Duration) -> Self {
         self.strict_max_access_ttl = Some(max_ttl);
+        self
+    }
+
+    /// Cap refresh custody at an already-admitted monotonic deadline.
+    /// Provider lifetime declarations may shorten, but never extend, this cap.
+    /// Expired grants deny cached access, refresh and replacement retrieval.
+    /// Use with strict access-token validation for hosted credentials.
+    /// This is process-local; it does not provide durable or replica custody.
+    #[must_use]
+    pub fn with_refresh_authority_deadline(mut self, deadline: Instant) -> Self {
+        self.refresh_authority_deadline = Some(deadline);
         self
     }
 
@@ -4185,6 +4256,84 @@ mod tests {
         assert!(bodies
             .iter()
             .all(|body| body.contains("refresh_token=refresh-secret")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounded_refresh_rotation_can_shorten_but_never_extend_authority() {
+        let (endpoint, requests) = spawn_token_endpoint_sequence(vec![
+            r#"{"access_token":"first-access","refresh_token":"first-rotation","expires_in":1,"token_type":"Bearer","scope":"scope-a","refresh_token_expires_in":60}"#.to_string(),
+            r#"{"access_token":"second-access","refresh_token":"second-rotation","expires_in":300,"token_type":"Bearer","scope":"scope-a","refresh_token_expires_in":18446744073709551615}"#.to_string(),
+        ]);
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "client-id",
+            None,
+            GOOGLE_AUTH_ENDPOINT,
+            endpoint,
+        )
+        .expect("client config");
+        let initial = Instant::now() + Duration::from_secs(3600);
+        let config = OAuthRefreshConfig::new(
+            client,
+            SecretString::new("refresh-secret"),
+            vec!["scope-a".to_string()],
+        )
+        .expect("refresh config")
+        .with_strict_access_token_response(Duration::from_secs(3600))
+        .with_refresh_authority_deadline(initial);
+        let provider = RefreshTokenProvider::new(config).expect("provider");
+        provider.access_token().await.expect("first exchange");
+        let shortened =
+            (*provider.refresh_authority_deadline.read().await).expect("shortened deadline");
+        assert!(shortened < initial);
+        assert!(shortened <= Instant::now() + Duration::from_secs(60));
+        provider.access_token().await.expect("second exchange");
+        assert_eq!(
+            *provider.refresh_authority_deadline.read().await,
+            Some(shortened)
+        );
+        assert_eq!(
+            provider
+                .access_token()
+                .await
+                .expect("cached")
+                .expose_secret(),
+            "second-access"
+        );
+        // Deterministic elapsed-deadline fixture: no wall-clock sleeps.
+        *provider.refresh_authority_deadline.write().await = Some(Instant::now());
+        assert!(provider.access_token().await.is_err());
+        assert!(provider.replacement_refresh_token().await.is_none());
+        assert!(provider.take_replacement_refresh_token().await.is_none());
+        let bodies = requests.lock().expect("requests");
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].contains("refresh_token=first-rotation"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounded_refresh_zero_lifetime_permanently_denies_further_exchange() {
+        let (endpoint, requests) = spawn_token_endpoint_sequence(vec![
+            r#"{"access_token":"expired-access","refresh_token":"expired-rotation","expires_in":300,"token_type":"Bearer","scope":"scope-a","refresh_token_expires_in":0}"#.to_string(),
+        ]);
+        let client = OAuthClientConfig::new_allow_insecure_loopback(
+            "client-id",
+            None,
+            GOOGLE_AUTH_ENDPOINT,
+            endpoint,
+        )
+        .expect("client config");
+        let config = OAuthRefreshConfig::new(
+            client,
+            SecretString::new("refresh-secret"),
+            vec!["scope-a".to_string()],
+        )
+        .expect("refresh config")
+        .with_strict_access_token_response(Duration::from_secs(3600))
+        .with_refresh_authority_deadline(Instant::now() + Duration::from_secs(3600));
+        let provider = RefreshTokenProvider::new(config).expect("provider");
+        assert!(provider.access_token().await.is_err());
+        assert!(provider.access_token().await.is_err());
+        assert!(provider.replacement_refresh_token().await.is_none());
+        assert_eq!(requests.lock().expect("requests").len(), 1);
     }
 
     #[test]
