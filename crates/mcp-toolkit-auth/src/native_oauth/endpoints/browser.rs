@@ -488,12 +488,14 @@ async fn callback<C: Send + Sync + 'static>(
                 verifier,
                 consent,
             } => {
+                // Capture before network I/O, not after verification or consent.
+                let exchange_started_at = std::time::Instant::now();
                 let exchange = pending
                     .finish_oidc(code, Some(provider_state), error)
                     .await
                     .map_err(|_| NativeOAuthError::InvalidGrant)?;
                 let exchange = verifier
-                    .verify(exchange)
+                    .verify_with_exchange_start(exchange, exchange_started_at)
                     .await
                     .map_err(|_| NativeOAuthError::InvalidGrant)?;
                 let subject = exchange.identity().1.to_owned();
@@ -845,6 +847,10 @@ mod tests {
                 exchange.identity(),
                 (PROVIDER_ISSUER, "signed-fixture-subject")
             );
+            let started = exchange
+                .exchange_started_at()
+                .expect("toolkit browser exchange start");
+            assert!(started <= std::time::Instant::now());
             let (_, _, tokens) = exchange.into_parts();
             assert_eq!(tokens.scope.as_deref(), Some("openid provider.read"));
             assert_eq!(

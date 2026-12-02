@@ -348,6 +348,7 @@ pub struct VerifiedOidcExchange {
     issuer: String,
     subject: String,
     tokens: crate::upstream_oauth::OAuthTokenSet,
+    exchange_started_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for VerifiedOidcExchange {
@@ -361,6 +362,20 @@ impl VerifiedOidcExchange {
     /// Return the stable provider identity (issuer, subject), not email.
     pub fn identity(&self) -> (&str, &str) {
         (&self.issuer, &self.subject)
+    }
+
+    /// Return the monotonic start of the toolkit-owned provider exchange.
+    ///
+    /// Browser routes preserve this timestamp through signature verification
+    /// and explicit consent. Direct calls to `OidcIdentityVerifier::verify`
+    /// have no observed exchange start and return `None`.
+    ///
+    /// # Security
+    /// Bound provider token lifetimes from this instant, not the later time
+    /// at which consent or identity verification completes. Do not persist
+    /// this process-local clock value across restarts.
+    pub fn exchange_started_at(&self) -> Option<Instant> {
+        self.exchange_started_at
     }
 
     /// Consume the verified exchange and return identity and provider tokens.
@@ -504,6 +519,26 @@ impl OidcIdentityVerifier {
         &self,
         exchange: crate::upstream_oauth::UnverifiedOidcExchange,
     ) -> Result<VerifiedOidcExchange, AuthError> {
+        self.verify_inner(exchange, None).await
+    }
+
+    // Only the toolkit-owned exchange path can supply an observed start.
+    pub(crate) async fn verify_with_exchange_start(
+        &self,
+        exchange: crate::upstream_oauth::UnverifiedOidcExchange,
+        exchange_started_at: Instant,
+    ) -> Result<VerifiedOidcExchange, AuthError> {
+        if exchange_started_at > Instant::now() {
+            return Err(AuthError::InvalidToken);
+        }
+        self.verify_inner(exchange, Some(exchange_started_at)).await
+    }
+
+    async fn verify_inner(
+        &self,
+        exchange: crate::upstream_oauth::UnverifiedOidcExchange,
+        exchange_started_at: Option<Instant>,
+    ) -> Result<VerifiedOidcExchange, AuthError> {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
         use jsonwebtoken::jwk::{KeyAlgorithm, KeyOperations};
@@ -613,6 +648,7 @@ impl OidcIdentityVerifier {
             issuer: claims.iss,
             subject: claims.sub,
             tokens: exchange.tokens,
+            exchange_started_at,
         })
     }
 }
@@ -730,6 +766,20 @@ mod tests {
             verified.identity(),
             ("https://issuer.example", "provider-user")
         );
+        assert_eq!(verified.exchange_started_at(), None);
+        let exchange_started_at = Instant::now() - Duration::from_secs(2);
+        let timed = verifier
+            .verify_with_exchange_start(exchange(&claims, "fixture-access"), exchange_started_at)
+            .await
+            .expect("timed exchange");
+        assert_eq!(timed.exchange_started_at(), Some(exchange_started_at));
+        assert!(verifier
+            .verify_with_exchange_start(
+                exchange(&claims, "fixture-access"),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .is_err());
         let debug = format!("{verified:?}");
         assert!(!debug.contains("provider-user"));
         assert!(!debug.contains("fixture-access"));
