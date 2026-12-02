@@ -838,7 +838,8 @@ impl RefreshTokenProvider {
         if self.refresh_authority_expired().await {
             return None;
         }
-        self.replacement_refresh_token.read().await.clone()
+        let replacement = self.replacement_refresh_token.read().await.clone();
+        replacement
     }
 
     /// Takes the latest provider-issued replacement refresh token.
@@ -853,7 +854,8 @@ impl RefreshTokenProvider {
         if self.refresh_authority_expired().await {
             return None;
         }
-        self.replacement_refresh_token.write().await.take()
+        let replacement = self.replacement_refresh_token.write().await.take();
+        replacement
     }
 
     async fn refresh_authority_expired(&self) -> bool {
@@ -914,9 +916,15 @@ impl RefreshTokenProvider {
         let authority_deadline = {
             let mut bound = self.refresh_authority_deadline.write().await;
             if let Some(previous) = *bound {
-                let deadline = token_set.refresh_token_expires_in.map_or(previous, |seconds| {
-                    previous.min(started.checked_add(Duration::from_secs(seconds)).unwrap_or(previous))
-                });
+                let deadline = token_set
+                    .refresh_token_expires_in
+                    .map_or(previous, |seconds| {
+                        previous.min(
+                            started
+                                .checked_add(Duration::from_secs(seconds))
+                                .unwrap_or(previous),
+                        )
+                    });
                 *bound = Some(deadline);
                 if deadline <= Instant::now() {
                     *writer = None;
@@ -975,7 +983,8 @@ impl RefreshTokenProvider {
         }
         *writer = Some(CachedAccessToken {
             value: access_token.clone(),
-            refresh_after: authority_deadline.map_or(refresh_after, |deadline| refresh_after.min(deadline)),
+            refresh_after: authority_deadline
+                .map_or(refresh_after, |deadline| refresh_after.min(deadline)),
         });
         Ok(access_token)
     }
@@ -4273,8 +4282,8 @@ mod tests {
         .with_refresh_authority_deadline(initial);
         let provider = RefreshTokenProvider::new(config).expect("provider");
         provider.access_token().await.expect("first exchange");
-        let shortened = (*provider.refresh_authority_deadline.read().await)
-            .expect("shortened deadline");
+        let shortened =
+            (*provider.refresh_authority_deadline.read().await).expect("shortened deadline");
         assert!(shortened < initial);
         assert!(shortened <= Instant::now() + Duration::from_secs(60));
         provider.access_token().await.expect("second exchange");
@@ -4283,7 +4292,11 @@ mod tests {
             Some(shortened)
         );
         assert_eq!(
-            provider.access_token().await.expect("cached").expose_secret(),
+            provider
+                .access_token()
+                .await
+                .expect("cached")
+                .expose_secret(),
             "second-access"
         );
         // Deterministic elapsed-deadline fixture: no wall-clock sleeps.
