@@ -156,9 +156,11 @@ fn deadline(sample: u64, started: Instant, expires: u64) -> Result<Instant, Nati
 }
 
 fn epoch_deadline(sample: u64, now: Instant, expires: Instant) -> Result<u64, NativeOAuthError> {
-    let remaining = u64::try_from(expires.saturating_duration_since(now).as_millis())
-        .map_err(unavailable)?;
-    sample.checked_add(remaining).ok_or(NativeOAuthError::Unavailable)
+    let remaining =
+        u64::try_from(expires.saturating_duration_since(now).as_millis()).map_err(unavailable)?;
+    sample
+        .checked_add(remaining)
+        .ok_or(NativeOAuthError::Unavailable)
 }
 
 impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
@@ -200,7 +202,8 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
             let snapshot: Snapshot = serde_json::from_slice(&payload).map_err(unavailable)?;
             if snapshot.policy != self.policy
                 || snapshot.clock > sample
-                || snapshot.pending.len().saturating_add(snapshot.codes.len()) > self.config.limits.max_pending
+                || snapshot.pending.len().saturating_add(snapshot.codes.len())
+                    > self.config.limits.max_pending
                 || snapshot.grants.len() > self.config.limits.max_grants
             {
                 return Err(NativeOAuthError::Unavailable);
@@ -213,16 +216,28 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
             for (key, item) in snapshot.pending {
                 let expires = deadline(sample, started, item.expires)?;
                 if expires > now {
-                    state.pending.insert(key, Pending { request: item.request, expires });
+                    state.pending.insert(
+                        key,
+                        Pending {
+                            request: item.request,
+                            expires,
+                        },
+                    );
                 }
             }
             for (key, item) in snapshot.codes {
                 let expires = deadline(sample, started, item.expires)?;
                 if expires > now {
                     let credentials = self.codec.decode(&item.subject, &item.reference)?;
-                    state.codes.insert(key, Code {
-                        request: item.request, subject: item.subject, credentials, expires,
-                    });
+                    state.codes.insert(
+                        key,
+                        Code {
+                            request: item.request,
+                            subject: item.subject,
+                            credentials,
+                            expires,
+                        },
+                    );
                 }
             }
             for (key, item) in snapshot.grants {
@@ -234,19 +249,22 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
                 let expires = deadline(sample, started, item.expires)?;
                 if expires > now {
                     let credentials = self.codec.decode(&item.subject, &item.reference)?;
-                    state.grants.insert(key, Grant {
-                        subject: item.subject,
-                        client_id: item.client_id,
-                        scopes: item.scopes,
-                        credentials,
-                        authorization_code_digest: item.authorization_code_digest,
-                        access_digest: item.access_digest,
-                        refresh_digest: item.refresh_digest,
-                        spent_refresh_digests: item.spent_refresh_digests,
-                        access_expires: deadline(sample, started, item.access_expires)?,
-                        access_exp_unix: item.access_expires / 1000,
-                        expires,
-                    });
+                    state.grants.insert(
+                        key,
+                        Grant {
+                            subject: item.subject,
+                            client_id: item.client_id,
+                            scopes: item.scopes,
+                            credentials,
+                            authorization_code_digest: item.authorization_code_digest,
+                            access_digest: item.access_digest,
+                            refresh_digest: item.refresh_digest,
+                            spent_refresh_digests: item.spent_refresh_digests,
+                            access_expires: deadline(sample, started, item.access_expires)?,
+                            access_exp_unix: item.access_expires / 1000,
+                            expires,
+                        },
+                    );
                 }
             }
         } else if row.revision != 0 {
@@ -287,32 +305,42 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
             grants: HashMap::new(),
         };
         for (key, item) in &state.pending {
-            snapshot.pending.insert(key.clone(), PendingRecord {
-                request: item.request.clone(), expires: expiry(item.expires)?,
-            });
+            snapshot.pending.insert(
+                key.clone(),
+                PendingRecord {
+                    request: item.request.clone(),
+                    expires: expiry(item.expires)?,
+                },
+            );
         }
         for (key, item) in &state.codes {
-            snapshot.codes.insert(key.clone(), CodeRecord {
-                request: item.request.clone(),
-                subject: item.subject.clone(),
-                reference: self.reference(&item.subject, &item.credentials)?,
-                expires: expiry(item.expires)?,
-            });
+            snapshot.codes.insert(
+                key.clone(),
+                CodeRecord {
+                    request: item.request.clone(),
+                    subject: item.subject.clone(),
+                    reference: self.reference(&item.subject, &item.credentials)?,
+                    expires: expiry(item.expires)?,
+                },
+            );
         }
         for (key, item) in &state.grants {
             let expires = expiry(item.expires)?;
-            snapshot.grants.insert(key.clone(), GrantRecord {
-                subject: item.subject.clone(),
-                client_id: item.client_id.clone(),
-                scopes: item.scopes.clone(),
-                reference: self.reference(&item.subject, &item.credentials)?,
-                authorization_code_digest: item.authorization_code_digest.clone(),
-                access_digest: item.access_digest.clone(),
-                refresh_digest: item.refresh_digest.clone(),
-                spent_refresh_digests: item.spent_refresh_digests.clone(),
-                access_expires: expiry(item.access_expires)?.min(expires),
-                expires,
-            });
+            snapshot.grants.insert(
+                key.clone(),
+                GrantRecord {
+                    subject: item.subject.clone(),
+                    client_id: item.client_id.clone(),
+                    scopes: item.scopes.clone(),
+                    reference: self.reference(&item.subject, &item.credentials)?,
+                    authorization_code_digest: item.authorization_code_digest.clone(),
+                    access_digest: item.access_digest.clone(),
+                    refresh_digest: item.refresh_digest.clone(),
+                    spent_refresh_digests: item.spent_refresh_digests.clone(),
+                    access_expires: expiry(item.access_expires)?.min(expires),
+                    expires,
+                },
+            );
         }
         Ok(snapshot)
     }
@@ -327,12 +355,20 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
             // Commit resulting state even if the operation rejects the request.
             let result = operation(&loaded.store);
             let snapshot = self.snapshot(&loaded)?;
-            let retired = loaded.references.difference(&snapshot.references()).cloned().collect();
+            let retired = loaded
+                .references
+                .difference(&snapshot.references())
+                .cloned()
+                .collect();
             let payload = serde_json::to_vec(&snapshot).map_err(unavailable)?;
             if payload.len() > MAX_SNAPSHOT_BYTES {
                 return Err(NativeOAuthError::Capacity);
             }
-            if self.repository.commit(loaded.revision, payload, retired).await? {
+            if self
+                .repository
+                .commit(loaded.revision, payload, retired)
+                .await?
+            {
                 return result.map(|value| (value, loaded.started.elapsed()));
             }
         }
@@ -361,7 +397,9 @@ impl<C: Send + Sync + 'static> DurableNativeOAuthBackend<C> {
     fn conservative_response(
         (mut response, elapsed): (NativeTokenResponse, Duration),
     ) -> Result<NativeTokenResponse, NativeOAuthError> {
-        response.expires_in = response.expires_in.saturating_sub(elapsed.as_secs().saturating_add(1));
+        response.expires_in = response
+            .expires_in
+            .saturating_sub(elapsed.as_secs().saturating_add(1));
         if response.expires_in == 0 {
             return Err(NativeOAuthError::InvalidGrant);
         }
@@ -387,15 +425,24 @@ impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for DurableNativeOAuthBacke
         &self.config
     }
 
-    async fn begin(&self, request: NativeAuthorizationRequest) -> Result<SecretString, NativeOAuthError> {
-        self.mutate(|store| store.begin(request.clone())).await.map(|(value, _)| value)
+    async fn begin(
+        &self,
+        request: NativeAuthorizationRequest,
+    ) -> Result<SecretString, NativeOAuthError> {
+        self.mutate(|store| store.begin(request.clone()))
+            .await
+            .map(|(value, _)| value)
     }
 
     async fn pending_request(
-        &self, transaction: &str, consume: bool,
+        &self,
+        transaction: &str,
+        consume: bool,
     ) -> Result<NativeAuthorizationRequest, NativeOAuthError> {
         if consume {
-            self.mutate(|store| Self::pending(store, transaction, true)).await.map(|(value, _)| value)
+            self.mutate(|store| Self::pending(store, transaction, true))
+                .await
+                .map(|(value, _)| value)
         } else {
             let loaded = self.load().await?;
             Self::pending(&loaded.store, transaction, false)
@@ -403,31 +450,64 @@ impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for DurableNativeOAuthBacke
     }
 
     async fn complete(
-        &self, transaction: &str, verified_subject: String,
-        approved_scopes: &BTreeSet<String>, credentials: Arc<C>,
+        &self,
+        transaction: &str,
+        verified_subject: String,
+        approved_scopes: &BTreeSet<String>,
+        credentials: Arc<C>,
     ) -> Result<SecretString, NativeOAuthError> {
         self.reference(&verified_subject, &credentials)?;
-        self.mutate(|store| store.complete(transaction, verified_subject.clone(), approved_scopes, credentials.clone()))
-            .await.map(|(value, _)| value)
+        self.mutate(|store| {
+            store.complete(
+                transaction,
+                verified_subject.clone(),
+                approved_scopes,
+                credentials.clone(),
+            )
+        })
+        .await
+        .map(|(value, _)| value)
     }
 
     async fn exchange_code(
-        &self, client_id: &str, redirect_uri: &str, resource: &str, code: &str, verifier: &str,
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        resource: &str,
+        code: &str,
+        verifier: &str,
     ) -> Result<NativeTokenResponse, NativeOAuthError> {
-        Self::conservative_response(self.mutate(|store| store.exchange_code(client_id, redirect_uri, resource, code, verifier)).await?)
+        Self::conservative_response(
+            self.mutate(|store| {
+                store.exchange_code(client_id, redirect_uri, resource, code, verifier)
+            })
+            .await?,
+        )
     }
 
     async fn refresh(
-        &self, client_id: &str, resource: &str, refresh_token: &str, scopes: Option<&BTreeSet<String>>,
+        &self,
+        client_id: &str,
+        resource: &str,
+        refresh_token: &str,
+        scopes: Option<&BTreeSet<String>>,
     ) -> Result<NativeTokenResponse, NativeOAuthError> {
-        Self::conservative_response(self.mutate(|store| store.refresh(client_id, resource, refresh_token, scopes)).await?)
+        Self::conservative_response(
+            self.mutate(|store| store.refresh(client_id, resource, refresh_token, scopes))
+                .await?,
+        )
     }
 
     async fn revoke(&self, client_id: &str, token: &str) -> Result<(), NativeOAuthError> {
-        self.mutate(|store| store.revoke(client_id, token)).await.map(|(value, _)| value)
+        self.mutate(|store| store.revoke(client_id, token))
+            .await
+            .map(|(value, _)| value)
     }
 
-    async fn verified_grant(&self, token: &str) -> Result<NativeVerifiedGrant<C>, NativeOAuthError> {
+    async fn verified_grant(
+        &self,
+        token: &str,
+    ) -> Result<NativeVerifiedGrant<C>, NativeOAuthError> {
         let loaded = self.load().await?;
         loaded.store.verified_grant(token)
     }
@@ -466,12 +546,23 @@ mod tests {
             let state = self.state.lock().unwrap();
             Ok(NativeStateRevision {
                 revision: state.revision,
-                database_unix_ms: u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap(),
+                database_unix_ms: u64::try_from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap(),
                 payload: state.payload.clone(),
             })
         }
 
-        async fn commit(&self, revision: u64, payload: Vec<u8>, retired: Vec<Vec<u8>>) -> Result<bool, NativeOAuthError> {
+        async fn commit(
+            &self,
+            revision: u64,
+            payload: Vec<u8>,
+            retired: Vec<Vec<u8>>,
+        ) -> Result<bool, NativeOAuthError> {
             if self.fail.load(Ordering::SeqCst) {
                 return Err(NativeOAuthError::Unavailable);
             }
@@ -514,12 +605,17 @@ mod tests {
             issuer: "https://mcp.example".into(),
             resource: RESOURCE.into(),
             clients: vec![NativePublicClient {
-                client_id: "fixture".into(), redirect_uris: vec![CALLBACK.into()], scopes: scopes(),
+                client_id: "fixture".into(),
+                redirect_uris: vec![CALLBACK.into()],
+                scopes: scopes(),
             }],
             limits: NativeOAuthLimits {
-                max_pending: 4, max_grants: 4,
-                pending_ttl: Duration::from_secs(60), code_ttl: Duration::from_secs(30),
-                access_ttl: Duration::from_secs(60), grant_ttl: Duration::from_secs(120),
+                max_pending: 4,
+                max_grants: 4,
+                pending_ttl: Duration::from_secs(60),
+                code_ttl: Duration::from_secs(30),
+                access_ttl: Duration::from_secs(60),
+                grant_ttl: Duration::from_secs(120),
             },
         }
     }
@@ -530,16 +626,36 @@ mod tests {
 
     fn request() -> NativeAuthorizationRequest {
         NativeAuthorizationRequest {
-            client_id: "fixture".into(), redirect_uri: CALLBACK.into(), resource: RESOURCE.into(),
-            state: "fixture-state".into(), scopes: scopes(), s256_challenge: digest(VERIFIER),
+            client_id: "fixture".into(),
+            redirect_uri: CALLBACK.into(),
+            resource: RESOURCE.into(),
+            state: "fixture-state".into(),
+            scopes: scopes(),
+            s256_challenge: digest(VERIFIER),
         }
     }
 
-    async fn code(first: &DurableNativeOAuthBackend<String>, second: &DurableNativeOAuthBackend<String>, subject: &str) -> String {
+    async fn code(
+        first: &DurableNativeOAuthBackend<String>,
+        second: &DurableNativeOAuthBackend<String>,
+        subject: &str,
+    ) -> String {
         let transaction = first.begin(request()).await.unwrap();
-        let redirect = second.complete(transaction.expose_secret(), subject.into(), &scopes(), Arc::new(subject.to_owned())).await.unwrap();
+        let redirect = second
+            .complete(
+                transaction.expose_secret(),
+                subject.into(),
+                &scopes(),
+                Arc::new(subject.to_owned()),
+            )
+            .await
+            .unwrap();
         let url = Url::parse(redirect.expose_secret()).unwrap();
-        url.query_pairs().find(|(key, _)| key == "code").unwrap().1.into_owned()
+        url.query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned()
     }
 
     #[tokio::test]
@@ -549,21 +665,67 @@ mod tests {
         let second = backend(repo.clone());
         repo.conflict.store(true, Ordering::SeqCst);
         let rejected = code(&first, &second, "first").await;
-        assert!(first.exchange_code("fixture", CALLBACK, RESOURCE, &rejected, "bad").await.is_err());
-        assert!(second.exchange_code("fixture", CALLBACK, RESOURCE, &rejected, VERIFIER).await.is_err());
-        assert!(repo.state.lock().unwrap().retired.contains(b"first".as_slice()));
+        assert!(first
+            .exchange_code("fixture", CALLBACK, RESOURCE, &rejected, "bad")
+            .await
+            .is_err());
+        assert!(second
+            .exchange_code("fixture", CALLBACK, RESOURCE, &rejected, VERIFIER)
+            .await
+            .is_err());
+        assert!(repo
+            .state
+            .lock()
+            .unwrap()
+            .retired
+            .contains(b"first".as_slice()));
 
         let code = code(&first, &second, "second").await;
-        let issued = second.exchange_code("fixture", CALLBACK, RESOURCE, &code, VERIFIER).await.unwrap();
+        let issued = second
+            .exchange_code("fixture", CALLBACK, RESOURCE, &code, VERIFIER)
+            .await
+            .unwrap();
         drop(second);
         let replacement = backend(repo.clone());
-        assert!(replacement.claims_for_access_token_async(issued.access_token.expose_secret()).await.is_ok());
-        assert!(replacement.claims_for_access_token(issued.access_token.expose_secret()).is_err());
-        let rotated = first.refresh("fixture", RESOURCE, issued.refresh_token.expose_secret(), None).await.unwrap();
-        assert!(replacement.verified_grant(issued.access_token.expose_secret()).await.is_err());
-        assert!(replacement.refresh("fixture", RESOURCE, issued.refresh_token.expose_secret(), None).await.is_err());
-        assert!(first.verified_grant(rotated.access_token.expose_secret()).await.is_err());
-        assert!(repo.state.lock().unwrap().retired.contains(b"second".as_slice()));
+        assert!(replacement
+            .claims_for_access_token_async(issued.access_token.expose_secret())
+            .await
+            .is_ok());
+        assert!(replacement
+            .claims_for_access_token(issued.access_token.expose_secret())
+            .is_err());
+        let rotated = first
+            .refresh(
+                "fixture",
+                RESOURCE,
+                issued.refresh_token.expose_secret(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(replacement
+            .verified_grant(issued.access_token.expose_secret())
+            .await
+            .is_err());
+        assert!(replacement
+            .refresh(
+                "fixture",
+                RESOURCE,
+                issued.refresh_token.expose_secret(),
+                None
+            )
+            .await
+            .is_err());
+        assert!(first
+            .verified_grant(rotated.access_token.expose_secret())
+            .await
+            .is_err());
+        assert!(repo
+            .state
+            .lock()
+            .unwrap()
+            .retired
+            .contains(b"second".as_slice()));
     }
 
     #[tokio::test]
@@ -571,17 +733,41 @@ mod tests {
         let repo = Arc::new(Repo::default());
         let first = backend(repo.clone());
         let code = code(&first, &first, "subject").await;
-        let tokens = first.exchange_code("fixture", CALLBACK, RESOURCE, &code, VERIFIER).await.unwrap();
+        let tokens = first
+            .exchange_code("fixture", CALLBACK, RESOURCE, &code, VERIFIER)
+            .await
+            .unwrap();
         repo.fail.store(true, Ordering::SeqCst);
-        assert!(first.claims_for_access_token_async(tokens.access_token.expose_secret()).await.is_err());
-        assert!(first.revoke("fixture", tokens.access_token.expose_secret()).await.is_err());
+        assert!(first
+            .claims_for_access_token_async(tokens.access_token.expose_secret())
+            .await
+            .is_err());
+        assert!(first
+            .revoke("fixture", tokens.access_token.expose_secret())
+            .await
+            .is_err());
         repo.fail.store(false, Ordering::SeqCst);
         let mut changed = config();
         changed.limits.max_pending = 2;
-        let different = DurableNativeOAuthBackend::new(changed, repo.clone(), Arc::new(Codec)).unwrap();
-        assert!(different.verified_grant(tokens.access_token.expose_secret()).await.is_err());
-        first.revoke("fixture", tokens.access_token.expose_secret()).await.unwrap();
-        assert!(backend(repo.clone()).verified_grant(tokens.access_token.expose_secret()).await.is_err());
-        assert!(repo.state.lock().unwrap().retired.contains(b"subject".as_slice()));
+        let different =
+            DurableNativeOAuthBackend::new(changed, repo.clone(), Arc::new(Codec)).unwrap();
+        assert!(different
+            .verified_grant(tokens.access_token.expose_secret())
+            .await
+            .is_err());
+        first
+            .revoke("fixture", tokens.access_token.expose_secret())
+            .await
+            .unwrap();
+        assert!(backend(repo.clone())
+            .verified_grant(tokens.access_token.expose_secret())
+            .await
+            .is_err());
+        assert!(repo
+            .state
+            .lock()
+            .unwrap()
+            .retired
+            .contains(b"subject".as_slice()));
     }
 }
