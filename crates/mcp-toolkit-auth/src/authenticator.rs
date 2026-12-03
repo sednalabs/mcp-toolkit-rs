@@ -357,7 +357,7 @@ impl Authenticator {
             }
             AuthMode::Introspection => {
                 if let Some(verifier) = &self.local_token_verifier {
-                    let claims = verifier.claims_for_access_token(token)?;
+                    let claims = verifier.claims_for_access_token_async(token).await?;
                     validate_issuer_audience(&claims, &self.config)?;
                     claims
                 } else {
