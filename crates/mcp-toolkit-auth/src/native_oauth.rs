@@ -21,12 +21,21 @@ pub mod consent;
 pub mod endpoints;
 
 /// Trusted access-token validation used by the common resource authenticator.
+#[async_trait::async_trait]
 pub trait LocalTokenVerifier: Send + Sync + fmt::Debug {
     /// Resolve a currently valid opaque access token to verified claims.
     ///
     /// # Errors
     /// Rejects unknown, expired, revoked or non-access credentials.
     fn claims_for_access_token(&self, token: &str) -> Result<Value, AuthError>;
+
+    /// Resolve claims without blocking an async request executor. Shared
+    /// stores override this method and fail closed on unavailable authority.
+    /// # Errors
+    /// Returns an authentication error for invalid or unavailable authority.
+    async fn claims_for_access_token_async(&self, token: &str) -> Result<Value, AuthError> {
+        self.claims_for_access_token(token)
+    }
 }
 
 #[derive(Clone)]
@@ -55,6 +64,7 @@ pub struct NativeOAuthConfig {
 
 /// Exact downstream authorization parameters. Only S256 PKCE is supported.
 /// The HTTP layer must reject duplicate request fields and other grant types.
+#[derive(Clone)]
 pub struct NativeAuthorizationRequest {
     pub client_id: String,
     pub redirect_uri: String,
@@ -98,6 +108,93 @@ pub struct NativeVerifiedGrant<C> {
     pub resource: String,
     pub scopes: BTreeSet<String>,
     pub credentials: Arc<C>,
+}
+
+/// Trusted asynchronous native authorization state boundary. Implementations
+/// must preserve the process-local validation, one-time consumption, replay
+/// revocation, expiry and capacity rules. Mutations must be atomic; unavailable
+/// state must never authenticate. Configuration is immutable and validated.
+/// This interface is not itself distributed storage or browser PKCE custody.
+#[async_trait::async_trait]
+pub trait NativeOAuthBackend<C: Send + Sync + 'static>: LocalTokenVerifier {
+    /// Return the immutable, validated client and issuer policy.
+    fn config(&self) -> &NativeOAuthConfig;
+
+    /// Admit a validated client authorization request; reject invalid or over-capacity requests.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn begin(
+        &self,
+        request: NativeAuthorizationRequest,
+    ) -> Result<SecretString, NativeOAuthError>;
+
+    /// Read or atomically consume one live pending request. Never expose pending state to clients.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn pending_request(
+        &self,
+        transaction: &str,
+        consume: bool,
+    ) -> Result<NativeAuthorizationRequest, NativeOAuthError>;
+
+    /// Consume pending state and issue a code only after trusted identity and consent verification.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn complete(
+        &self,
+        transaction: &str,
+        verified_subject: String,
+        approved_scopes: &BTreeSet<String>,
+        credentials: Arc<C>,
+    ) -> Result<SecretString, NativeOAuthError>;
+
+    /// Atomically exchange a code; consume invalid attempts and revoke replayed code families.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn exchange_code(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        resource: &str,
+        code: &str,
+        verifier: &str,
+    ) -> Result<NativeTokenResponse, NativeOAuthError>;
+
+    /// Rotate authority without extending lifetime; revoke replayed refresh families.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn refresh(
+        &self,
+        client_id: &str,
+        resource: &str,
+        refresh_token: &str,
+        scopes: Option<&BTreeSet<String>>,
+    ) -> Result<NativeTokenResponse, NativeOAuthError>;
+
+    /// Revoke the exact client's grant family; do not reveal whether an unknown token exists.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn revoke(&self, client_id: &str, token: &str) -> Result<(), NativeOAuthError>;
+
+    /// Recover provider custody only for a current verified local access token.
+    /// # Errors
+    /// Returns an error when the operation cannot be safely completed.
+    /// # Security
+    /// Do not log tokens or private state; preserve exact client/resource binding.
+    async fn verified_grant(&self, token: &str)
+        -> Result<NativeVerifiedGrant<C>, NativeOAuthError>;
 }
 
 struct Pending {
@@ -635,6 +732,93 @@ impl<C: Send + Sync + 'static> LocalTokenVerifier for NativeOAuthStore<C> {
     }
 }
 
+#[async_trait::async_trait]
+impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for NativeOAuthStore<C> {
+    fn config(&self) -> &NativeOAuthConfig {
+        &self.config
+    }
+
+    async fn begin(
+        &self,
+        request: NativeAuthorizationRequest,
+    ) -> Result<SecretString, NativeOAuthError> {
+        NativeOAuthStore::begin(self, request)
+    }
+
+    async fn pending_request(
+        &self,
+        transaction: &str,
+        consume: bool,
+    ) -> Result<NativeAuthorizationRequest, NativeOAuthError> {
+        if !valid_secret(transaction) {
+            return Err(NativeOAuthError::InvalidGrant);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| NativeOAuthError::Unavailable)?;
+        state.prune(Instant::now());
+        let key = digest(transaction);
+        if consume {
+            state.pending.remove(&key).map(|pending| pending.request)
+        } else {
+            state
+                .pending
+                .get(&key)
+                .map(|pending| pending.request.clone())
+        }
+        .ok_or(NativeOAuthError::InvalidGrant)
+    }
+
+    async fn complete(
+        &self,
+        transaction: &str,
+        verified_subject: String,
+        approved_scopes: &BTreeSet<String>,
+        credentials: Arc<C>,
+    ) -> Result<SecretString, NativeOAuthError> {
+        NativeOAuthStore::complete(
+            self,
+            transaction,
+            verified_subject,
+            approved_scopes,
+            credentials,
+        )
+    }
+
+    async fn exchange_code(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        resource: &str,
+        code: &str,
+        verifier: &str,
+    ) -> Result<NativeTokenResponse, NativeOAuthError> {
+        NativeOAuthStore::exchange_code(self, client_id, redirect_uri, resource, code, verifier)
+    }
+
+    async fn refresh(
+        &self,
+        client_id: &str,
+        resource: &str,
+        refresh_token: &str,
+        scopes: Option<&BTreeSet<String>>,
+    ) -> Result<NativeTokenResponse, NativeOAuthError> {
+        NativeOAuthStore::refresh(self, client_id, resource, refresh_token, scopes)
+    }
+
+    async fn revoke(&self, client_id: &str, token: &str) -> Result<(), NativeOAuthError> {
+        NativeOAuthStore::revoke(self, client_id, token)
+    }
+
+    async fn verified_grant(
+        &self,
+        token: &str,
+    ) -> Result<NativeVerifiedGrant<C>, NativeOAuthError> {
+        NativeOAuthStore::verified_grant(self, token)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,6 +1113,29 @@ mod tests {
         assert!(store
             .verified_grant(tokens.access_token.expose_secret())
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn backend_pending_consumption_is_single_use_across_handles() {
+        let concrete = Arc::new(fixture());
+        let first: Arc<dyn NativeOAuthBackend<String>> = concrete.clone();
+        let second: Arc<dyn NativeOAuthBackend<String>> = concrete;
+        let transaction = first.begin(request()).await.unwrap();
+        let token = transaction.expose_secret();
+        assert_eq!(
+            second
+                .pending_request(token, false)
+                .await
+                .unwrap()
+                .client_id,
+            request().client_id
+        );
+        let (a, b) = tokio::join!(
+            first.pending_request(token, true),
+            second.pending_request(token, true)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(first.pending_request(token, false).await.is_err());
     }
 
     #[tokio::test]

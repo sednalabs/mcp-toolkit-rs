@@ -4,8 +4,10 @@
 //! application adapters. No callback query parameter establishes an identity.
 //! Mount on the configured HTTPS issuer only, behind admission and rate limits.
 
+#[cfg(test)]
+use super::digest;
 use super::{
-    authorization_request, digest, form_value, invalid_request, store_error, valid_url,
+    authorization_request, form_value, invalid_request, store_error, valid_url, NativeOAuthBackend,
     NativeOAuthError, NativeOAuthStore, SecretString, UniqueForm, MAX_FORM_BYTES,
 };
 use crate::native_oauth::consent::{
@@ -128,8 +130,8 @@ enum LoginMode<C> {
     },
 }
 
-struct BrowserState<C> {
-    native: Arc<NativeOAuthStore<C>>,
+struct BrowserState<C: Send + Sync + 'static> {
+    native: Arc<dyn NativeOAuthBackend<C>>,
     pending: Arc<PendingOAuthStore>,
     login: LoginMode<C>,
     provider: Url,
@@ -212,12 +214,39 @@ pub fn oidc_browser_consent_router<C: Send + Sync + 'static>(
     provider_client_id: &str,
     jwks_uri: &str,
 ) -> Result<Router, NativeOAuthError> {
+    oidc_browser_consent_router_with_backend(
+        native,
+        pending,
+        login,
+        provider_endpoint,
+        provider_issuer,
+        provider_client_id,
+        jwks_uri,
+    )
+}
+
+/// Route verified browser consent and local code issuance through a trusted
+/// asynchronous native backend. Upstream PKCE and consent payloads remain
+/// process-local and require separate custody/affinity qualification.
+/// # Errors
+/// Rejects invalid browser or consent configuration.
+/// # Security
+/// Use the same backend for local token routes and resource verification.
+pub fn oidc_browser_consent_router_with_backend<C: Send + Sync + 'static>(
+    native: Arc<dyn NativeOAuthBackend<C>>,
+    pending: Arc<PendingOAuthStore>,
+    login: Arc<dyn NativeOidcBrowserLogin<C>>,
+    provider_endpoint: &str,
+    provider_issuer: &str,
+    provider_client_id: &str,
+    jwks_uri: &str,
+) -> Result<Router, NativeOAuthError> {
     let verifier = OidcIdentityVerifier::new(provider_issuer, provider_client_id, jwks_uri)
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let consent = BrowserConsentStore::new(
-        native.config.limits.max_pending,
+        native.config().limits.max_pending,
         native
-            .config
+            .config()
             .limits
             .pending_ttl
             .min(std::time::Duration::from_secs(300)),
@@ -236,7 +265,7 @@ pub fn oidc_browser_consent_router<C: Send + Sync + 'static>(
 }
 
 fn browser_router_inner<C: Send + Sync + 'static>(
-    native: Arc<NativeOAuthStore<C>>,
+    native: Arc<dyn NativeOAuthBackend<C>>,
     pending: Arc<PendingOAuthStore>,
     login: LoginMode<C>,
     provider_endpoint: &str,
@@ -246,7 +275,7 @@ fn browser_router_inner<C: Send + Sync + 'static>(
         return Err(NativeOAuthError::InvalidConfiguration);
     }
     let issuer =
-        Url::parse(&native.config.issuer).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+        Url::parse(&native.config().issuer).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     if issuer.path() != "/" || issuer.query().is_some() {
         return Err(NativeOAuthError::InvalidConfiguration);
     }
@@ -325,56 +354,32 @@ fn sensitive_location(value: &str) -> Option<HeaderValue> {
     Some(header)
 }
 
-fn cancel<C>(store: &NativeOAuthStore<C>, transaction: &str) {
-    if let Ok(mut state) = store.state.lock() {
-        let _ = state.pending.remove(&digest(transaction));
-    }
+async fn cancel<C: Send + Sync + 'static>(store: &dyn NativeOAuthBackend<C>, transaction: &str) {
+    let _ = store.pending_request(transaction, true).await;
 }
 
 // Only called after browser-bound consent has been consumed. Use the exact
 // previously admitted redirect and state; never accept either from the POST.
-fn deny_authorization<C>(
-    store: &NativeOAuthStore<C>,
+async fn deny_authorization<C: Send + Sync + 'static>(
+    store: &dyn NativeOAuthBackend<C>,
     transaction: &str,
 ) -> Result<HeaderValue, NativeOAuthError> {
-    let mut state = store
-        .state
-        .lock()
-        .map_err(|_| NativeOAuthError::Unavailable)?;
-    state.prune(std::time::Instant::now());
-    let pending = state
-        .pending
-        .remove(&digest(transaction))
-        .ok_or(NativeOAuthError::InvalidGrant)?;
+    let pending = store.pending_request(transaction, true).await?;
     let mut redirect =
-        Url::parse(&pending.request.redirect_uri).map_err(|_| NativeOAuthError::InvalidGrant)?;
+        Url::parse(&pending.redirect_uri).map_err(|_| NativeOAuthError::InvalidGrant)?;
     redirect
         .query_pairs_mut()
         .append_pair("error", "access_denied")
-        .append_pair("state", &pending.request.state);
+        .append_pair("state", &pending.state);
     sensitive_location(redirect.as_str()).ok_or(NativeOAuthError::InvalidGrant)
 }
 
-fn requested_authority<C>(
-    store: &NativeOAuthStore<C>,
+async fn requested_authority<C: Send + Sync + 'static>(
+    store: &dyn NativeOAuthBackend<C>,
     transaction: &str,
 ) -> Result<(String, BTreeSet<String>, String), NativeOAuthError> {
-    let mut state = store
-        .state
-        .lock()
-        .map_err(|_| NativeOAuthError::Unavailable)?;
-    state.prune(std::time::Instant::now());
-    state
-        .pending
-        .get(&digest(transaction))
-        .map(|pending| {
-            (
-                pending.request.client_id.clone(),
-                pending.request.scopes.clone(),
-                pending.request.redirect_uri.clone(),
-            )
-        })
-        .ok_or(NativeOAuthError::InvalidGrant)
+    let pending = store.pending_request(transaction, false).await?;
+    Ok((pending.client_id, pending.scopes, pending.redirect_uri))
 }
 
 async fn authorize<C: Send + Sync + 'static>(
@@ -390,7 +395,7 @@ async fn authorize<C: Send + Sync + 'static>(
     };
     let client_id = request.client_id.clone();
     let scopes = request.scopes.clone();
-    let transaction = match state.native.begin(request) {
+    let transaction = match state.native.begin(request).await {
         Ok(transaction) => transaction,
         Err(error) => return store_error(error),
     };
@@ -424,7 +429,7 @@ async fn authorize<C: Send + Sync + 'static>(
             }
         }
     }
-    cancel(&state.native, transaction.expose_secret());
+    cancel(state.native.as_ref(), transaction.expose_secret()).await;
     store_error(NativeOAuthError::Unavailable)
 }
 
@@ -474,7 +479,7 @@ async fn callback<C: Send + Sync + 'static>(
     let transaction = SecretString::new(scope.principal());
     let result = async {
         let (client_id, requested, redirect_uri) =
-            requested_authority(&state.native, transaction.expose_secret())?;
+            requested_authority(state.native.as_ref(), transaction.expose_secret()).await?;
         let verified = match &state.login {
             LoginMode::Provider(login) => {
                 let tokens = pending
@@ -510,7 +515,7 @@ async fn callback<C: Send + Sync + 'static>(
                         payload: exchange,
                     })?;
                     let mut response = consent_page(
-                        &state.native.config.resource,
+                        &state.native.config().resource,
                         &redirect_uri,
                         &client_id,
                         &issuer,
@@ -532,12 +537,15 @@ async fn callback<C: Send + Sync + 'static>(
                 }
             }
         };
-        let location = state.native.complete(
-            transaction.expose_secret(),
-            verified.subject,
-            &verified.approved_scopes,
-            verified.credentials,
-        )?;
+        let location = state
+            .native
+            .complete(
+                transaction.expose_secret(),
+                verified.subject,
+                &verified.approved_scopes,
+                verified.credentials,
+            )
+            .await?;
         let location =
             sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)?;
         Ok(redirect(location, clear.clone()))
@@ -546,7 +554,7 @@ async fn callback<C: Send + Sync + 'static>(
     match result {
         Ok(response) => response,
         Err(error) => {
-            cancel(&state.native, transaction.expose_secret());
+            cancel(state.native.as_ref(), transaction.expose_secret()).await;
             let mut response = store_error(error);
             response
                 .headers_mut()
@@ -676,14 +684,15 @@ async fn consent_decision<C: Send + Sync + 'static>(
     };
     let (transaction, result) = match decision {
         BrowserConsentDecision::Denied { transaction } => {
-            let result = deny_authorization(&state.native, transaction.expose_secret());
+            let result =
+                deny_authorization(state.native.as_ref(), transaction.expose_secret()).await;
             (transaction, result)
         }
         BrowserConsentDecision::Approved(request) => {
             let transaction = request.transaction;
             let result = async {
                 let (client_id, scopes, _) =
-                    requested_authority(&state.native, transaction.expose_secret())?;
+                    requested_authority(state.native.as_ref(), transaction.expose_secret()).await?;
                 if client_id != request.client_id
                     || scopes != request.scopes
                     || request.payload.identity()
@@ -694,12 +703,15 @@ async fn consent_decision<C: Send + Sync + 'static>(
                 let approved = login
                     .consent(&transaction, &client_id, &scopes, request.payload)
                     .await?;
-                let location = state.native.complete(
-                    transaction.expose_secret(),
-                    request.subject,
-                    &approved.approved_scopes,
-                    approved.credentials,
-                )?;
+                let location = state
+                    .native
+                    .complete(
+                        transaction.expose_secret(),
+                        request.subject,
+                        &approved.approved_scopes,
+                        approved.credentials,
+                    )
+                    .await?;
                 sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)
             }
             .await;
@@ -709,7 +721,7 @@ async fn consent_decision<C: Send + Sync + 'static>(
     match result {
         Ok(location) => redirect(location, clear),
         Err(error) => {
-            cancel(&state.native, transaction.expose_secret());
+            cancel(state.native.as_ref(), transaction.expose_secret()).await;
             let mut response = store_error(error);
             response
                 .headers_mut()
@@ -1106,7 +1118,7 @@ mod tests {
             let verifier =
                 OidcIdentityVerifier::signed_browser_fixture(PROVIDER_ISSUER, "upstream-fixture");
             let router = browser_router_inner(
-                Arc::clone(&native),
+                native.clone(),
                 pending,
                 LoginMode::Oidc {
                     login: login.clone(),

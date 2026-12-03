@@ -28,10 +28,13 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use super::{
-    digest, valid_scope, valid_url, NativeAuthorizationRequest, NativeOAuthError, NativeOAuthStore,
-    NativeTokenResponse,
+    valid_scope, valid_url, NativeAuthorizationRequest, NativeOAuthBackend, NativeOAuthConfig,
+    NativeOAuthError, NativeOAuthStore, NativeTokenResponse,
 };
 use crate::upstream_oauth::SecretString;
+
+#[cfg(test)]
+use super::digest;
 
 pub mod browser;
 
@@ -72,6 +75,16 @@ impl<'de> Deserialize<'de> for UniqueForm {
 /// and consent callback is available. Do not mount on an unauthenticated
 /// plaintext public listener or treat these endpoints as upstream revocation.
 pub fn token_router<C: Send + Sync + 'static>(store: Arc<NativeOAuthStore<C>>) -> Router {
+    token_router_with_backend(store)
+}
+
+/// Mount the same bounded token routes over a trusted asynchronous backend.
+/// # Security
+/// Use the same backend and immutable policy for admission and verification.
+/// Never fall back to process-local state on backend failure.
+pub fn token_router_with_backend<C: Send + Sync + 'static>(
+    store: Arc<dyn NativeOAuthBackend<C>>,
+) -> Router {
     Router::new()
         .route("/oauth/token", post(token::<C>))
         .route("/oauth/revoke", post(revoke::<C>))
@@ -91,9 +104,22 @@ pub fn token_router<C: Send + Sync + 'static>(store: Arc<NativeOAuthStore<C>>) -
 /// and revocation routes. This advertises neither dynamic registration nor
 /// upstream provider revocation. All advertised URLs must be externally reachable.
 pub fn discovery_router<C>(store: &NativeOAuthStore<C>) -> Result<Router, NativeOAuthError> {
-    let issuer = reqwest::Url::parse(&store.config.issuer)
-        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
-    let resource = reqwest::Url::parse(&store.config.resource)
+    discovery_router_for_config(&store.config)
+}
+
+/// Derive discovery from the same validated backend that issues local tokens.
+/// # Errors
+/// Rejects unsupported issuer or resource URLs.
+pub fn discovery_router_with_backend<C: Send + Sync + 'static>(
+    store: &dyn NativeOAuthBackend<C>,
+) -> Result<Router, NativeOAuthError> {
+    discovery_router_for_config(store.config())
+}
+
+fn discovery_router_for_config(config: &NativeOAuthConfig) -> Result<Router, NativeOAuthError> {
+    let issuer =
+        reqwest::Url::parse(&config.issuer).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let resource = reqwest::Url::parse(&config.resource)
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     if issuer.path() != "/"
         || issuer.query().is_some()
@@ -112,14 +138,13 @@ pub fn discovery_router<C>(store: &NativeOAuthStore<C>) -> Result<Router, Native
             .map(|url| url.to_string())
             .map_err(|_| NativeOAuthError::InvalidConfiguration)
     };
-    let scopes: BTreeSet<_> = store
-        .config
+    let scopes: BTreeSet<_> = config
         .clients
         .iter()
         .flat_map(|client| client.scopes.iter().cloned())
         .collect();
     let authorization_metadata = json!({
-        "issuer": store.config.issuer,
+        "issuer": config.issuer,
         "authorization_endpoint": endpoint("/oauth/authorize")?,
         "token_endpoint": endpoint("/oauth/token")?,
         "revocation_endpoint": endpoint("/oauth/revoke")?,
@@ -132,8 +157,8 @@ pub fn discovery_router<C>(store: &NativeOAuthStore<C>) -> Result<Router, Native
         "scopes_supported": scopes,
     });
     let resource_metadata = json!({
-        "resource": store.config.resource,
-        "authorization_servers": [store.config.issuer],
+        "resource": config.resource,
+        "authorization_servers": [config.issuer],
         "bearer_methods_supported": ["header"],
         "scopes_supported": scopes,
     });
@@ -186,6 +211,19 @@ pub fn authorization_router<C: Send + Sync + 'static>(
     starter: Arc<dyn NativeLoginStarter>,
     provider_endpoint: &str,
 ) -> Result<Router, NativeOAuthError> {
+    authorization_router_with_backend(store, starter, provider_endpoint)
+}
+
+/// Mount authorization admission over a trusted asynchronous backend.
+/// # Errors
+/// Rejects unsafe provider configuration.
+/// # Security
+/// The provider adapter must bind and independently verify browser login.
+pub fn authorization_router_with_backend<C: Send + Sync + 'static>(
+    store: Arc<dyn NativeOAuthBackend<C>>,
+    starter: Arc<dyn NativeLoginStarter>,
+    provider_endpoint: &str,
+) -> Result<Router, NativeOAuthError> {
     if !valid_url(provider_endpoint, false) {
         return Err(NativeOAuthError::InvalidConfiguration);
     }
@@ -231,7 +269,7 @@ fn authorization_request(form: &UniqueForm) -> Option<NativeAuthorizationRequest
 }
 
 type AuthorizationState<C> = (
-    Arc<NativeOAuthStore<C>>,
+    Arc<dyn NativeOAuthBackend<C>>,
     Arc<dyn NativeLoginStarter>,
     reqwest::Url,
 );
@@ -255,7 +293,7 @@ async fn authorize<C: Send + Sync + 'static>(
     };
     let client_id = request.client_id.clone();
     let scopes = request.scopes.clone();
-    let transaction = match store.begin(request) {
+    let transaction = match store.begin(request).await {
         Ok(transaction) => transaction,
         Err(err) => return store_error(err),
     };
@@ -289,9 +327,9 @@ async fn authorize<C: Send + Sync + 'static>(
         }
     }
     // Do not retain a local pending authorization when upstream login failed.
-    if let Ok(mut state) = store.state.lock() {
-        let _ = state.pending.remove(&digest(transaction.expose_secret()));
-    }
+    let _ = store
+        .pending_request(transaction.expose_secret(), true)
+        .await;
     error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
 }
 
@@ -347,8 +385,8 @@ fn form_value<'a>(form: &'a UniqueForm, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn public_client<'a, C>(
-    store: &NativeOAuthStore<C>,
+fn public_client<'a>(
+    config: &NativeOAuthConfig,
     headers: &HeaderMap,
     form: &'a UniqueForm,
 ) -> Option<&'a str> {
@@ -361,8 +399,7 @@ fn public_client<'a, C>(
         return None;
     }
     let client_id = form_value(form, "client_id")?;
-    store
-        .config
+    config
         .clients
         .iter()
         .any(|client| client.client_id == client_id)
@@ -370,14 +407,14 @@ fn public_client<'a, C>(
 }
 
 async fn token<C: Send + Sync + 'static>(
-    State(store): State<Arc<NativeOAuthStore<C>>>,
+    State(store): State<Arc<dyn NativeOAuthBackend<C>>>,
     headers: HeaderMap,
     form: Result<Form<UniqueForm>, FormRejection>,
 ) -> Response {
     let Ok(Form(form)) = form else {
         return invalid_request();
     };
-    let Some(client_id) = public_client(&store, &headers, &form) else {
+    let Some(client_id) = public_client(store.config(), &headers, &form) else {
         return error(StatusCode::BAD_REQUEST, "invalid_client");
     };
     let Some(resource) = form_value(&form, "resource") else {
@@ -395,7 +432,11 @@ async fn token<C: Send + Sync + 'static>(
             if form.0.contains_key("refresh_token") || form.0.contains_key("scope") {
                 return invalid_request();
             }
-            token_reply(store.exchange_code(client_id, redirect, resource, code, verifier))
+            token_reply(
+                store
+                    .exchange_code(client_id, redirect, resource, code, verifier)
+                    .await,
+            )
         }
         Some("refresh_token") => {
             let Some(refresh_token) = form_value(&form, "refresh_token") else {
@@ -415,7 +456,11 @@ async fn token<C: Send + Sync + 'static>(
             } else {
                 None
             };
-            token_reply(store.refresh(client_id, resource, refresh_token, scopes.as_ref()))
+            token_reply(
+                store
+                    .refresh(client_id, resource, refresh_token, scopes.as_ref())
+                    .await,
+            )
         }
         Some(_) => error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
         None => invalid_request(),
@@ -423,20 +468,20 @@ async fn token<C: Send + Sync + 'static>(
 }
 
 async fn revoke<C: Send + Sync + 'static>(
-    State(store): State<Arc<NativeOAuthStore<C>>>,
+    State(store): State<Arc<dyn NativeOAuthBackend<C>>>,
     headers: HeaderMap,
     form: Result<Form<UniqueForm>, FormRejection>,
 ) -> Response {
     let Ok(Form(form)) = form else {
         return invalid_request();
     };
-    let Some(client_id) = public_client(&store, &headers, &form) else {
+    let Some(client_id) = public_client(store.config(), &headers, &form) else {
         return error(StatusCode::BAD_REQUEST, "invalid_client");
     };
     let Some(token) = form_value(&form, "token") else {
         return invalid_request();
     };
-    match store.revoke(client_id, token) {
+    match store.revoke(client_id, token).await {
         Ok(()) => (
             StatusCode::OK,
             [(CACHE_CONTROL, "no-store"), (PRAGMA, "no-cache")],
