@@ -186,21 +186,15 @@ pub trait NativeOAuthBackend<C: Send + Sync + 'static>: LocalTokenVerifier {
     /// Returns an error when the operation cannot be safely completed.
     /// # Security
     /// Do not log tokens or private state; preserve exact client/resource binding.
-    async fn revoke(
-        &self,
-        client_id: &str,
-        token: &str,
-    ) -> Result<(), NativeOAuthError>;
+    async fn revoke(&self, client_id: &str, token: &str) -> Result<(), NativeOAuthError>;
 
     /// Recover provider custody only for a current verified local access token.
     /// # Errors
     /// Returns an error when the operation cannot be safely completed.
     /// # Security
     /// Do not log tokens or private state; preserve exact client/resource binding.
-    async fn verified_grant(
-        &self,
-        token: &str,
-    ) -> Result<NativeVerifiedGrant<C>, NativeOAuthError>;
+    async fn verified_grant(&self, token: &str)
+        -> Result<NativeVerifiedGrant<C>, NativeOAuthError>;
 }
 
 struct Pending {
@@ -768,7 +762,10 @@ impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for NativeOAuthStore<C> {
         if consume {
             state.pending.remove(&key).map(|pending| pending.request)
         } else {
-            state.pending.get(&key).map(|pending| pending.request.clone())
+            state
+                .pending
+                .get(&key)
+                .map(|pending| pending.request.clone())
         }
         .ok_or(NativeOAuthError::InvalidGrant)
     }
@@ -780,7 +777,13 @@ impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for NativeOAuthStore<C> {
         approved_scopes: &BTreeSet<String>,
         credentials: Arc<C>,
     ) -> Result<SecretString, NativeOAuthError> {
-        NativeOAuthStore::complete(self, transaction, verified_subject, approved_scopes, credentials)
+        NativeOAuthStore::complete(
+            self,
+            transaction,
+            verified_subject,
+            approved_scopes,
+            credentials,
+        )
     }
 
     async fn exchange_code(
@@ -804,11 +807,7 @@ impl<C: Send + Sync + 'static> NativeOAuthBackend<C> for NativeOAuthStore<C> {
         NativeOAuthStore::refresh(self, client_id, resource, refresh_token, scopes)
     }
 
-    async fn revoke(
-        &self,
-        client_id: &str,
-        token: &str,
-    ) -> Result<(), NativeOAuthError> {
+    async fn revoke(&self, client_id: &str, token: &str) -> Result<(), NativeOAuthError> {
         NativeOAuthStore::revoke(self, client_id, token)
     }
 
@@ -1124,7 +1123,11 @@ mod tests {
         let transaction = first.begin(request()).await.unwrap();
         let token = transaction.expose_secret();
         assert_eq!(
-            second.pending_request(token, false).await.unwrap().client_id,
+            second
+                .pending_request(token, false)
+                .await
+                .unwrap()
+                .client_id,
             request().client_id
         );
         let (a, b) = tokio::join!(

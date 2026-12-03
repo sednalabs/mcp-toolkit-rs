@@ -4,12 +4,12 @@
 //! application adapters. No callback query parameter establishes an identity.
 //! Mount on the configured HTTPS issuer only, behind admission and rate limits.
 
-use super::{
-    authorization_request, form_value, invalid_request, store_error, valid_url,
-    NativeOAuthBackend, NativeOAuthError, NativeOAuthStore, SecretString, UniqueForm, MAX_FORM_BYTES,
-};
 #[cfg(test)]
 use super::digest;
+use super::{
+    authorization_request, form_value, invalid_request, store_error, valid_url, NativeOAuthBackend,
+    NativeOAuthError, NativeOAuthStore, SecretString, UniqueForm, MAX_FORM_BYTES,
+};
 use crate::native_oauth::consent::{
     BrowserConsentDecision, BrowserConsentStore, PendingBrowserConsent,
 };
@@ -215,7 +215,13 @@ pub fn oidc_browser_consent_router<C: Send + Sync + 'static>(
     jwks_uri: &str,
 ) -> Result<Router, NativeOAuthError> {
     oidc_browser_consent_router_with_backend(
-        native, pending, login, provider_endpoint, provider_issuer, provider_client_id, jwks_uri,
+        native,
+        pending,
+        login,
+        provider_endpoint,
+        provider_issuer,
+        provider_client_id,
+        jwks_uri,
     )
 }
 
@@ -348,10 +354,7 @@ fn sensitive_location(value: &str) -> Option<HeaderValue> {
     Some(header)
 }
 
-async fn cancel<C: Send + Sync + 'static>(
-    store: &dyn NativeOAuthBackend<C>,
-    transaction: &str,
-) {
+async fn cancel<C: Send + Sync + 'static>(store: &dyn NativeOAuthBackend<C>, transaction: &str) {
     let _ = store.pending_request(transaction, true).await;
 }
 
@@ -534,12 +537,15 @@ async fn callback<C: Send + Sync + 'static>(
                 }
             }
         };
-        let location = state.native.complete(
-            transaction.expose_secret(),
-            verified.subject,
-            &verified.approved_scopes,
-            verified.credentials,
-        ).await?;
+        let location = state
+            .native
+            .complete(
+                transaction.expose_secret(),
+                verified.subject,
+                &verified.approved_scopes,
+                verified.credentials,
+            )
+            .await?;
         let location =
             sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)?;
         Ok(redirect(location, clear.clone()))
@@ -678,7 +684,8 @@ async fn consent_decision<C: Send + Sync + 'static>(
     };
     let (transaction, result) = match decision {
         BrowserConsentDecision::Denied { transaction } => {
-            let result = deny_authorization(state.native.as_ref(), transaction.expose_secret()).await;
+            let result =
+                deny_authorization(state.native.as_ref(), transaction.expose_secret()).await;
             (transaction, result)
         }
         BrowserConsentDecision::Approved(request) => {
@@ -696,12 +703,15 @@ async fn consent_decision<C: Send + Sync + 'static>(
                 let approved = login
                     .consent(&transaction, &client_id, &scopes, request.payload)
                     .await?;
-                let location = state.native.complete(
-                    transaction.expose_secret(),
-                    request.subject,
-                    &approved.approved_scopes,
-                    approved.credentials,
-                ).await?;
+                let location = state
+                    .native
+                    .complete(
+                        transaction.expose_secret(),
+                        request.subject,
+                        &approved.approved_scopes,
+                        approved.credentials,
+                    )
+                    .await?;
                 sensitive_location(location.expose_secret()).ok_or(NativeOAuthError::InvalidGrant)
             }
             .await;
@@ -1108,7 +1118,7 @@ mod tests {
             let verifier =
                 OidcIdentityVerifier::signed_browser_fixture(PROVIDER_ISSUER, "upstream-fixture");
             let router = browser_router_inner(
-                Arc::clone(&native),
+                native.clone(),
                 pending,
                 LoginMode::Oidc {
                     login: login.clone(),

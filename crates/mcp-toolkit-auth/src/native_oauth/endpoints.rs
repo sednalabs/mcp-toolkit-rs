@@ -117,8 +117,8 @@ pub fn discovery_router_with_backend<C: Send + Sync + 'static>(
 }
 
 fn discovery_router_for_config(config: &NativeOAuthConfig) -> Result<Router, NativeOAuthError> {
-    let issuer = reqwest::Url::parse(&config.issuer)
-        .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let issuer =
+        reqwest::Url::parse(&config.issuer).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let resource = reqwest::Url::parse(&config.resource)
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     if issuer.path() != "/"
@@ -327,7 +327,9 @@ async fn authorize<C: Send + Sync + 'static>(
         }
     }
     // Do not retain a local pending authorization when upstream login failed.
-    let _ = store.pending_request(transaction.expose_secret(), true).await;
+    let _ = store
+        .pending_request(transaction.expose_secret(), true)
+        .await;
     error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
 }
 
@@ -430,7 +432,11 @@ async fn token<C: Send + Sync + 'static>(
             if form.0.contains_key("refresh_token") || form.0.contains_key("scope") {
                 return invalid_request();
             }
-            token_reply(store.exchange_code(client_id, redirect, resource, code, verifier).await)
+            token_reply(
+                store
+                    .exchange_code(client_id, redirect, resource, code, verifier)
+                    .await,
+            )
         }
         Some("refresh_token") => {
             let Some(refresh_token) = form_value(&form, "refresh_token") else {
@@ -450,7 +456,11 @@ async fn token<C: Send + Sync + 'static>(
             } else {
                 None
             };
-            token_reply(store.refresh(client_id, resource, refresh_token, scopes.as_ref()).await)
+            token_reply(
+                store
+                    .refresh(client_id, resource, refresh_token, scopes.as_ref())
+                    .await,
+            )
         }
         Some(_) => error(StatusCode::BAD_REQUEST, "unsupported_grant_type"),
         None => invalid_request(),
@@ -606,8 +616,8 @@ mod tests {
             ("https://mcp.example", "https://mcp.example//mcp"),
         ] {
             let mut store = Arc::try_unwrap(fixture()).unwrap();
-            config.issuer = issuer.into();
-            config.resource = resource.into();
+            store.config.issuer = issuer.into();
+            store.config.resource = resource.into();
             assert!(matches!(
                 discovery_router(&store),
                 Err(NativeOAuthError::InvalidConfiguration)
