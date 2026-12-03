@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::{upstream_oauth::SecretString, AuthError};
 
 pub mod consent;
+pub mod durable;
 pub mod endpoints;
 
 /// Trusted access-token validation used by the common resource authenticator.
@@ -38,14 +39,14 @@ pub trait LocalTokenVerifier: Send + Sync + fmt::Debug {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct NativePublicClient {
     pub client_id: String,
     pub redirect_uris: Vec<String>,
     pub scopes: BTreeSet<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct NativeOAuthLimits {
     pub max_pending: usize,
     pub max_grants: usize,
@@ -55,6 +56,7 @@ pub struct NativeOAuthLimits {
     pub grant_ttl: Duration,
 }
 
+#[derive(Clone, serde::Serialize)]
 pub struct NativeOAuthConfig {
     pub issuer: String,
     pub resource: String,
@@ -64,7 +66,7 @@ pub struct NativeOAuthConfig {
 
 /// Exact downstream authorization parameters. Only S256 PKCE is supported.
 /// The HTTP layer must reject duplicate request fields and other grant types.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct NativeAuthorizationRequest {
     pub client_id: String,
     pub redirect_uri: String,
