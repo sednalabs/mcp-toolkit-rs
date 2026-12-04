@@ -302,13 +302,18 @@ pub fn oidc_browser_consent_router_with_durable_storage<C: Send + Sync + 'static
         provider_issuer,
         storage.provider_client.client_id(),
         jwks_uri,
-    ).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    )
+    .map_err(|_| NativeOAuthError::InvalidConfiguration)?;
     let provider_endpoint = storage.provider_client.authorization_endpoint().to_owned();
     let custody = DurableBrowserCustody::new(native.config(), storage, provider_issuer, jwks_uri)?;
     browser_router_with_storage(
         native,
         BrowserStorage::Durable(Arc::new(custody)),
-        LoginMode::Oidc { login, verifier: Arc::new(verifier), consent: None },
+        LoginMode::Oidc {
+            login,
+            verifier: Arc::new(verifier),
+            consent: None,
+        },
         &provider_endpoint,
         provider_issuer,
     )
@@ -321,7 +326,13 @@ fn browser_router_inner<C: Send + Sync + 'static>(
     provider_endpoint: &str,
     provider_issuer: &str,
 ) -> Result<Router, NativeOAuthError> {
-    browser_router_with_storage(native, BrowserStorage::Local(pending), login, provider_endpoint, provider_issuer)
+    browser_router_with_storage(
+        native,
+        BrowserStorage::Local(pending),
+        login,
+        provider_endpoint,
+        provider_issuer,
+    )
 }
 
 fn browser_router_with_storage<C: Send + Sync + 'static>(
@@ -346,13 +357,14 @@ fn browser_router_with_storage<C: Send + Sync + 'static>(
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?
         .to_string();
     let origin = issuer.origin().ascii_serialization();
-    let explicit_consent = matches!(&storage, BrowserStorage::Durable(_)) || matches!(
-        &login,
-        LoginMode::Oidc {
-            consent: Some(_),
-            ..
-        }
-    );
+    let explicit_consent = matches!(&storage, BrowserStorage::Durable(_))
+        || matches!(
+            &login,
+            LoginMode::Oidc {
+                consent: Some(_),
+                ..
+            }
+        );
     let state = Arc::new(BrowserState {
         native,
         storage,
@@ -484,8 +496,13 @@ async fn authorize<C: Send + Sync + 'static>(
             // an asserted principal. Native and pending stores bound capacity.
             if let Ok(scope) = PendingOAuthScope::new(transaction.expose_secret(), FLOW) {
                 let cookie = match &state.storage {
-                    BrowserStorage::Local(pending) => pending.insert_browser_cookie(scope, prepared).map(|(_, cookie)| cookie).map_err(|_| NativeOAuthError::Unavailable),
-                    BrowserStorage::Durable(custody) => custody.stage_pending(scope, prepared).await,
+                    BrowserStorage::Local(pending) => pending
+                        .insert_browser_cookie(scope, prepared)
+                        .map(|(_, cookie)| cookie)
+                        .map_err(|_| NativeOAuthError::Unavailable),
+                    BrowserStorage::Durable(custody) => {
+                        custody.stage_pending(scope, prepared).await
+                    }
                 };
                 if let Ok(cookie) = cookie {
                     return redirect(location, cookie);
@@ -540,8 +557,11 @@ async fn callback<C: Send + Sync + 'static>(
                 (scope, prepared, clear)
             })
             .map_err(|_| NativeOAuthError::InvalidGrant),
-        BrowserStorage::Durable(custody) => custody
-            .take_pending(provider_state, &headers, &state.callback).await,
+        BrowserStorage::Durable(custody) => {
+            custody
+                .take_pending(provider_state, &headers, &state.callback)
+                .await
+        }
     };
     let (scope, pending, clear) = match claimed {
         Ok(claimed) => claimed,
@@ -574,11 +594,13 @@ async fn callback<C: Send + Sync + 'static>(
                 // consent. It is cryptographically reverified after one-use
                 // consumption; no reconstructed "verified" object is trusted.
                 let original = match &state.storage {
-                    BrowserStorage::Durable(_) => Some(crate::upstream_oauth::UnverifiedOidcExchange {
-                        tokens: exchange.tokens.clone(),
-                        id_token: exchange.id_token.clone(),
-                        expected_nonce: exchange.expected_nonce.clone(),
-                    }),
+                    BrowserStorage::Durable(_) => {
+                        Some(crate::upstream_oauth::UnverifiedOidcExchange {
+                            tokens: exchange.tokens.clone(),
+                            id_token: exchange.id_token.clone(),
+                            expected_nonce: exchange.expected_nonce.clone(),
+                        })
+                    }
                     BrowserStorage::Local(_) => None,
                 };
                 let exchange = verifier
@@ -589,22 +611,31 @@ async fn callback<C: Send + Sync + 'static>(
                 if consent.is_some() || original.is_some() {
                     let issuer = exchange.identity().0.to_owned();
                     let body = match (&state.storage, original, consent) {
-                        (BrowserStorage::Durable(custody), Some(original), _) => custody.stage_consent(PendingBrowserConsent {
-                            transaction: transaction.clone(),
-                            client_id: client_id.clone(),
-                            issuer: issuer.clone(),
-                            subject: subject.clone(),
-                            scopes: requested.clone(),
-                            payload: original,
-                        }, exchange_started_at).await?,
-                        (BrowserStorage::Local(_), None, Some(consent)) => consent.stage(PendingBrowserConsent {
-                            transaction: transaction.clone(),
-                            client_id: client_id.clone(),
-                            issuer: issuer.clone(),
-                            subject: subject.clone(),
-                            scopes: requested.clone(),
-                            payload: exchange,
-                        })?,
+                        (BrowserStorage::Durable(custody), Some(original), _) => {
+                            custody
+                                .stage_consent(
+                                    PendingBrowserConsent {
+                                        transaction: transaction.clone(),
+                                        client_id: client_id.clone(),
+                                        issuer: issuer.clone(),
+                                        subject: subject.clone(),
+                                        scopes: requested.clone(),
+                                        payload: original,
+                                    },
+                                    exchange_started_at,
+                                )
+                                .await?
+                        }
+                        (BrowserStorage::Local(_), None, Some(consent)) => {
+                            consent.stage(PendingBrowserConsent {
+                                transaction: transaction.clone(),
+                                client_id: client_id.clone(),
+                                issuer: issuer.clone(),
+                                subject: subject.clone(),
+                                scopes: requested.clone(),
+                                payload: exchange,
+                            })?
+                        }
                         _ => return Err(NativeOAuthError::Unavailable),
                     };
                     let mut response = consent_page(
@@ -776,7 +807,9 @@ async fn consent_decision<C: Send + Sync + 'static>(
             Some(consent) => consent.decide(handle, &headers, approve),
             None => Err(NativeOAuthError::InvalidGrant),
         },
-        BrowserStorage::Durable(custody) => custody.decide(handle, &headers, approve, verifier).await,
+        BrowserStorage::Durable(custody) => {
+            custody.decide(handle, &headers, approve, verifier).await
+        }
     };
     let (decision, clear) = match decided {
         Ok(decision) => decision,

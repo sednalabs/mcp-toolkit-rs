@@ -2291,7 +2291,8 @@ impl OAuthClientConfig {
             self.token_auth_method,
             &self.redirect_uris,
             self.kind,
-        )).ok()?;
+        ))
+        .ok()?;
         Some(oauth_callback_correlation_key(&binding))
     }
 }
@@ -2305,15 +2306,18 @@ impl PendingOAuthAuthorization {
         if self.client.browser_custody_binding()? != client_binding || self.is_expired() {
             return None;
         }
-        Some((PendingBrowserRecord {
-            client_binding,
-            scopes: self.scopes.clone(),
-            state: self.state.secret().to_owned(),
-            code_verifier: self.code_verifier.secret().to_owned(),
-            redirect_uri: self.redirect_uri.clone(),
-            authorization_url: self.authorization_url.clone(),
-            nonce: self.oidc_nonce.as_ref()?.expose_secret().to_owned(),
-        }, self.expires_at))
+        Some((
+            PendingBrowserRecord {
+                client_binding,
+                scopes: self.scopes.clone(),
+                state: self.state.secret().to_owned(),
+                code_verifier: self.code_verifier.secret().to_owned(),
+                redirect_uri: self.redirect_uri.clone(),
+                authorization_url: self.authorization_url.clone(),
+                nonce: self.oidc_nonce.as_ref()?.expose_secret().to_owned(),
+            },
+            self.expires_at,
+        ))
     }
 }
 
@@ -2332,7 +2336,10 @@ impl PendingBrowserRecord {
             || !self.scopes.iter().any(|scope| scope == "openid")
             || self.nonce.is_empty()
             || !(43..=128).contains(&self.code_verifier.len())
-            || !self.code_verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+            || !self
+                .code_verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
         {
             return None;
         }
