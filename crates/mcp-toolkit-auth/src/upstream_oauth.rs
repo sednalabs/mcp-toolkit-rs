@@ -2266,6 +2266,89 @@ pub struct PendingOAuthAuthorization {
     oidc_nonce: Option<SecretString>,
 }
 
+// This is private trusted-custody data, never an HTTP or tool input.
+// The configured client (including its secret) is supplied independently
+// at recovery; only its binding is persisted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingBrowserRecord {
+    client_binding: String,
+    scopes: Vec<String>,
+    state: String,
+    code_verifier: String,
+    redirect_uri: String,
+    authorization_url: String,
+    nonce: String,
+}
+
+impl OAuthClientConfig {
+    pub(crate) fn browser_custody_binding(&self) -> Option<String> {
+        let binding = serde_json::to_string(&(
+            &self.client_id,
+            self.client_secret.as_ref().map(SecretString::expose_secret),
+            &self.authorization_endpoint,
+            &self.token_endpoint,
+            self.token_auth_method,
+            &self.redirect_uris,
+            self.kind,
+        )).ok()?;
+        Some(oauth_callback_correlation_key(&binding))
+    }
+}
+
+impl PendingOAuthAuthorization {
+    pub(crate) fn browser_custody_record(
+        &self,
+        client: &OAuthClientConfig,
+    ) -> Option<(PendingBrowserRecord, Instant)> {
+        let client_binding = client.browser_custody_binding()?;
+        if self.client.browser_custody_binding()? != client_binding || self.is_expired() {
+            return None;
+        }
+        Some((PendingBrowserRecord {
+            client_binding,
+            scopes: self.scopes.clone(),
+            state: self.state.secret().to_owned(),
+            code_verifier: self.code_verifier.secret().to_owned(),
+            redirect_uri: self.redirect_uri.clone(),
+            authorization_url: self.authorization_url.clone(),
+            nonce: self.oidc_nonce.as_ref()?.expose_secret().to_owned(),
+        }, self.expires_at))
+    }
+}
+
+impl PendingBrowserRecord {
+    pub(crate) fn restore(
+        self,
+        client: &OAuthClientConfig,
+        state: &str,
+        callback: &str,
+        expires_at: Instant,
+    ) -> Option<PendingOAuthAuthorization> {
+        if self.client_binding != client.browser_custody_binding()?
+            || self.state != state
+            || self.redirect_uri != callback
+            || expires_at <= Instant::now()
+            || !self.scopes.iter().any(|scope| scope == "openid")
+            || self.nonce.is_empty()
+            || !(43..=128).contains(&self.code_verifier.len())
+            || !self.code_verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+        {
+            return None;
+        }
+        Some(PendingOAuthAuthorization {
+            client: client.clone(),
+            scopes: self.scopes,
+            state: CsrfToken::new(self.state),
+            code_verifier: PkceCodeVerifier::new(self.code_verifier),
+            redirect_uri: self.redirect_uri,
+            authorization_url: self.authorization_url,
+            expires_at,
+            oidc_nonce: Some(SecretString::new(self.nonce)),
+        })
+    }
+}
+
 impl fmt::Debug for PendingOAuthAuthorization {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingOAuthAuthorization")

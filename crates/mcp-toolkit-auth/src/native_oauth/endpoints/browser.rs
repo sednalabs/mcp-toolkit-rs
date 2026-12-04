@@ -4,6 +4,10 @@
 //! application adapters. No callback query parameter establishes an identity.
 //! Mount on the configured HTTPS issuer only, behind admission and rate limits.
 
+mod durable;
+
+use durable::DurableBrowserCustody;
+
 #[cfg(test)]
 use super::digest;
 use super::{
@@ -130,9 +134,14 @@ enum LoginMode<C> {
     },
 }
 
+enum BrowserStorage {
+    Local(Arc<PendingOAuthStore>),
+    Durable(Arc<DurableBrowserCustody>),
+}
+
 struct BrowserState<C: Send + Sync + 'static> {
     native: Arc<dyn NativeOAuthBackend<C>>,
-    pending: Arc<PendingOAuthStore>,
+    storage: BrowserStorage,
     login: LoginMode<C>,
     provider: Url,
     provider_issuer: String,
@@ -264,9 +273,60 @@ pub fn oidc_browser_consent_router_with_backend<C: Send + Sync + 'static>(
     )
 }
 
+/// Operator-provided browser storage, separate from native grant storage.
+/// The repository must encrypt/authenticate payloads, enforce a distinct
+/// namespace, use a shared authoritative clock, and never return stale data.
+/// It receives sensitive PKCE and provider-token data; never log payloads.
+pub struct DurableBrowserStorage {
+    pub repository: Arc<dyn crate::native_oauth::durable::NativeStateRepository>,
+    pub provider_client: crate::upstream_oauth::OAuthClientConfig,
+}
+
+/// Construct mandatory OIDC browser consent using shared, single-use custody.
+/// No local storage fallback. The callback and consent POST may reach
+/// different replicas. Consent re-verifies the original signed exchange.
+/// # Errors
+/// Rejects mismatched client, provider, issuer, or bounded storage policy.
+/// # Security
+/// Use a dedicated encrypted browser repository, not the native grant
+/// repository; both must be identically configured across replicas. Keep the
+/// public route gated until the deployment and repository are qualified.
+pub fn oidc_browser_consent_router_with_durable_storage<C: Send + Sync + 'static>(
+    native: Arc<dyn NativeOAuthBackend<C>>,
+    storage: DurableBrowserStorage,
+    login: Arc<dyn NativeOidcBrowserLogin<C>>,
+    provider_issuer: &str,
+    jwks_uri: &str,
+) -> Result<Router, NativeOAuthError> {
+    let verifier = OidcIdentityVerifier::new(
+        provider_issuer,
+        storage.provider_client.client_id(),
+        jwks_uri,
+    ).map_err(|_| NativeOAuthError::InvalidConfiguration)?;
+    let provider_endpoint = storage.provider_client.authorization_endpoint().to_owned();
+    let custody = DurableBrowserCustody::new(native.config(), storage, provider_issuer, jwks_uri)?;
+    browser_router_with_storage(
+        native,
+        BrowserStorage::Durable(Arc::new(custody)),
+        LoginMode::Oidc { login, verifier: Arc::new(verifier), consent: None },
+        &provider_endpoint,
+        provider_issuer,
+    )
+}
+
 fn browser_router_inner<C: Send + Sync + 'static>(
     native: Arc<dyn NativeOAuthBackend<C>>,
     pending: Arc<PendingOAuthStore>,
+    login: LoginMode<C>,
+    provider_endpoint: &str,
+    provider_issuer: &str,
+) -> Result<Router, NativeOAuthError> {
+    browser_router_with_storage(native, BrowserStorage::Local(pending), login, provider_endpoint, provider_issuer)
+}
+
+fn browser_router_with_storage<C: Send + Sync + 'static>(
+    native: Arc<dyn NativeOAuthBackend<C>>,
+    storage: BrowserStorage,
     login: LoginMode<C>,
     provider_endpoint: &str,
     provider_issuer: &str,
@@ -286,7 +346,7 @@ fn browser_router_inner<C: Send + Sync + 'static>(
         .map_err(|_| NativeOAuthError::InvalidConfiguration)?
         .to_string();
     let origin = issuer.origin().ascii_serialization();
-    let explicit_consent = matches!(
+    let explicit_consent = matches!(&storage, BrowserStorage::Durable(_)) || matches!(
         &login,
         LoginMode::Oidc {
             consent: Some(_),
@@ -295,7 +355,7 @@ fn browser_router_inner<C: Send + Sync + 'static>(
     );
     let state = Arc::new(BrowserState {
         native,
-        pending,
+        storage,
         login,
         provider,
         provider_issuer: provider_issuer.to_owned(),
@@ -423,7 +483,11 @@ async fn authorize<C: Send + Sync + 'static>(
             // Before login, this scope is an opaque transaction binding, not
             // an asserted principal. Native and pending stores bound capacity.
             if let Ok(scope) = PendingOAuthScope::new(transaction.expose_secret(), FLOW) {
-                if let Ok((_, cookie)) = state.pending.insert_browser_cookie(scope, prepared) {
+                let cookie = match &state.storage {
+                    BrowserStorage::Local(pending) => pending.insert_browser_cookie(scope, prepared).map(|(_, cookie)| cookie).map_err(|_| NativeOAuthError::Unavailable),
+                    BrowserStorage::Durable(custody) => custody.stage_pending(scope, prepared).await,
+                };
+                if let Ok(cookie) = cookie {
                     return redirect(location, cookie);
                 }
             }
@@ -468,14 +532,21 @@ async fn callback<C: Send + Sync + 'static>(
     {
         return invalid_request();
     }
-    let Ok((bound, clear)) =
-        state
-            .pending
+    let claimed = match &state.storage {
+        BrowserStorage::Local(pending) => pending
             .consume_browser_cookie(provider_state, &headers, FLOW, &state.callback)
-    else {
-        return invalid_request();
+            .map(|(bound, clear)| {
+                let (scope, prepared) = bound.into_parts();
+                (scope, prepared, clear)
+            })
+            .map_err(|_| NativeOAuthError::InvalidGrant),
+        BrowserStorage::Durable(custody) => custody
+            .take_pending(provider_state, &headers, &state.callback).await,
     };
-    let (scope, pending) = bound.into_parts();
+    let (scope, pending, clear) = match claimed {
+        Ok(claimed) => claimed,
+        Err(error) => return store_error(error),
+    };
     let transaction = SecretString::new(scope.principal());
     let result = async {
         let (client_id, requested, redirect_uri) =
@@ -499,21 +570,43 @@ async fn callback<C: Send + Sync + 'static>(
                     .finish_oidc(code, Some(provider_state), error)
                     .await
                     .map_err(|_| NativeOAuthError::InvalidGrant)?;
+                // Retain the original signed exchange only for encrypted durable
+                // consent. It is cryptographically reverified after one-use
+                // consumption; no reconstructed "verified" object is trusted.
+                let original = match &state.storage {
+                    BrowserStorage::Durable(_) => Some(crate::upstream_oauth::UnverifiedOidcExchange {
+                        tokens: exchange.tokens.clone(),
+                        id_token: exchange.id_token.clone(),
+                        expected_nonce: exchange.expected_nonce.clone(),
+                    }),
+                    BrowserStorage::Local(_) => None,
+                };
                 let exchange = verifier
                     .verify_with_exchange_start(exchange, exchange_started_at)
                     .await
                     .map_err(|_| NativeOAuthError::InvalidGrant)?;
                 let subject = exchange.identity().1.to_owned();
-                if let Some(consent) = consent {
+                if consent.is_some() || original.is_some() {
                     let issuer = exchange.identity().0.to_owned();
-                    let body = consent.stage(PendingBrowserConsent {
-                        transaction: transaction.clone(),
-                        client_id: client_id.clone(),
-                        issuer: issuer.clone(),
-                        subject: subject.clone(),
-                        scopes: requested.clone(),
-                        payload: exchange,
-                    })?;
+                    let body = match (&state.storage, original, consent) {
+                        (BrowserStorage::Durable(custody), Some(original), _) => custody.stage_consent(PendingBrowserConsent {
+                            transaction: transaction.clone(),
+                            client_id: client_id.clone(),
+                            issuer: issuer.clone(),
+                            subject: subject.clone(),
+                            scopes: requested.clone(),
+                            payload: original,
+                        }, exchange_started_at).await?,
+                        (BrowserStorage::Local(_), None, Some(consent)) => consent.stage(PendingBrowserConsent {
+                            transaction: transaction.clone(),
+                            client_id: client_id.clone(),
+                            issuer: issuer.clone(),
+                            subject: subject.clone(),
+                            scopes: requested.clone(),
+                            payload: exchange,
+                        })?,
+                        _ => return Err(NativeOAuthError::Unavailable),
+                    };
                     let mut response = consent_page(
                         &state.native.config().resource,
                         &redirect_uri,
@@ -672,13 +765,20 @@ async fn consent_decision<C: Send + Sync + 'static>(
     };
     let LoginMode::Oidc {
         login,
-        consent: Some(consent),
-        ..
+        consent,
+        verifier,
     } = &state.login
     else {
         return invalid_request();
     };
-    let (decision, clear) = match consent.decide(handle, &headers, approve) {
+    let decided = match &state.storage {
+        BrowserStorage::Local(_) => match consent {
+            Some(consent) => consent.decide(handle, &headers, approve),
+            None => Err(NativeOAuthError::InvalidGrant),
+        },
+        BrowserStorage::Durable(custody) => custody.decide(handle, &headers, approve, verifier).await,
+    };
+    let (decision, clear) = match decided {
         Ok(decision) => decision,
         Err(error) => return store_error(error),
     };
