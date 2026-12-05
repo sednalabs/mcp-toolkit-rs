@@ -151,7 +151,13 @@ impl Connection {
         let sql = CString::new(sql).map_err(|_| "NUL in SQL")?;
         let mut result = NativeResult::new();
         // SAFETY: Exclusive live connection and valid SQL and result out pointer.
-        unsafe { success(ffi::duckdb_query(self.inner.conn, sql.as_ptr(), &mut result.0)) }
+        unsafe {
+            success(ffi::duckdb_query(
+                self.inner.conn,
+                sql.as_ptr(),
+                &mut result.0,
+            ))
+        }
     }
 
     pub fn prepare(&mut self, sql: &str) -> Result<Statement<'_>> {
@@ -208,10 +214,16 @@ impl Statement<'_> {
                     Param::U64(v) => ffi::duckdb_bind_uint64(self.handle, n, v),
                     Param::F64(v) => ffi::duckdb_bind_double(self.handle, n, v),
                     Param::Text(v) => ffi::duckdb_bind_varchar_length(
-                        self.handle, n, v.as_ptr().cast(), v.len() as ffi::idx_t,
+                        self.handle,
+                        n,
+                        v.as_ptr().cast(),
+                        v.len() as ffi::idx_t,
                     ),
                     Param::Blob(v) => ffi::duckdb_bind_blob(
-                        self.handle, n, v.as_ptr().cast(), v.len() as ffi::idx_t,
+                        self.handle,
+                        n,
+                        v.as_ptr().cast(),
+                        v.len() as ffi::idx_t,
                     ),
                 })?;
             }
@@ -239,8 +251,14 @@ impl NativeResult {
     }
 
     fn rows(&mut self, limits: Limits) -> Result<Rows> {
-        let mut budget = Budget { values: limits.values, bytes: limits.bytes };
-        let mut output = Rows { columns: Vec::new(), rows: Vec::new() };
+        let mut budget = Budget {
+            values: limits.values,
+            bytes: limits.bytes,
+        };
+        let mut output = Rows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
         // SAFETY: The result was successfully executed. Each chunk is owned
         // until all borrowed vectors have been decoded; no pointer escapes.
         unsafe {
@@ -251,13 +269,18 @@ impl NativeResult {
                 if name.is_null() {
                     return Err("missing column name");
                 }
-                let name = CStr::from_ptr(name).to_str().map_err(|_| "invalid column name")?;
+                let name = CStr::from_ptr(name)
+                    .to_str()
+                    .map_err(|_| "invalid column name")?;
                 budget.bytes(name.len())?;
                 let ty = ffi::duckdb_column_type(&mut self.0, i);
-                output.columns.push(Column { name: name.to_owned(), logical_type: type_label(ty) });
+                output.columns.push(Column {
+                    name: name.to_owned(),
+                    logical_type: type_label(ty),
+                });
             }
             loop {
-                let chunk = Chunk(ffi::duckdb_fetch_chunk(&mut self.0));
+                let chunk = Chunk(ffi::duckdb_fetch_chunk(self.0));
                 if chunk.0.is_null() {
                     if !ffi::duckdb_result_error(&mut self.0).is_null() {
                         return Err("DuckDB fetch failed");
@@ -268,15 +291,27 @@ impl NativeResult {
                 if ffi::duckdb_data_chunk_get_column_count(chunk.0) != columns {
                     return Err("inconsistent column count");
                 }
+                // Normalize result vectors before reading physical buffers.
+                if size == 0 {
+                    continue;
+                }
+                if size > limits.rows.saturating_sub(output.rows.len()) as ffi::idx_t {
+                    return Err("row budget exceeded");
+                }
+                let selection = Selection::identity(size)?;
+                let mut flat = Vec::new();
+                for col in 0..columns {
+                    let source = ffi::duckdb_data_chunk_get_vector(chunk.0, col);
+                    flat.push(Flat::copy(source, &selection, size)?);
+                }
                 for row in 0..size {
                     if output.rows.len() >= limits.rows {
                         return Err("row budget exceeded");
                     }
                     budget.value()?;
                     let mut values = Vec::new();
-                    for col in 0..columns {
-                        let vector = ffi::duckdb_data_chunk_get_vector(chunk.0, col);
-                        values.push(read_cell(vector, row, size, &mut budget, 0)?);
+                    for vector in &flat {
+                        values.push(read_cell(vector.0, row, size, &mut budget, 0)?);
                     }
                     output.rows.push(values);
                 }
@@ -301,6 +336,73 @@ impl Drop for Chunk {
             if !self.0.is_null() {
                 ffi::duckdb_destroy_data_chunk(&mut self.0);
             }
+        }
+    }
+}
+
+struct Selection(ffi::duckdb_selection_vector);
+
+impl Selection {
+    unsafe fn identity(size: ffi::idx_t) -> Result<Self> {
+        // SAFETY: The native selection owns exactly size writable indices.
+        let size32 = u32::try_from(size).map_err(|_| "selection size overflow")?;
+        let selection = Self(unsafe { ffi::duckdb_create_selection_vector(size) });
+        if selection.0.is_null() {
+            return Err("selection allocation failed");
+        }
+        let data = unsafe { ffi::duckdb_selection_vector_get_data_ptr(selection.0) };
+        if data.is_null() {
+            return Err("selection data missing");
+        }
+        for i in 0..size32 {
+            unsafe { data.add(i as usize).write(i) };
+        }
+        Ok(selection)
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Only the owner destroys the selection.
+            unsafe { ffi::duckdb_destroy_selection_vector(self.0) }
+        }
+    }
+}
+
+struct Flat(ffi::duckdb_vector);
+
+impl Flat {
+    unsafe fn copy(
+        source: ffi::duckdb_vector,
+        selection: &Selection,
+        size: ffi::idx_t,
+    ) -> Result<Self> {
+        if source.is_null() {
+            return Err("missing source vector");
+        }
+        // SAFETY: The source belongs to the held result chunk. The selection
+        // is identity over size rows. DuckDB 1.5.6 VectorOperations::Copy
+        // resolves constant/dictionary/sequence representations and recursively
+        // copies nested values into the newly allocated flat destination.
+        let ty = LogicalType(unsafe { ffi::duckdb_vector_get_column_type(source) });
+        if ty.0.is_null() {
+            return Err("missing source type");
+        }
+        let result = Self(unsafe { ffi::duckdb_create_vector(ty.0, size) });
+        if result.0.is_null() {
+            return Err("flat vector allocation failed");
+        }
+        unsafe { ffi::duckdb_vector_copy_sel(source, result.0, selection.0, size, 0, 0) };
+        Ok(result)
+    }
+}
+
+impl Drop for Flat {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: The flat vector is uniquely owned and no decoded value borrows it.
+            unsafe { ffi::duckdb_destroy_vector(&mut self.0) }
         }
     }
 }
@@ -330,50 +432,41 @@ impl NativeString {
             return Err("missing native string");
         }
         // SAFETY: Owns a native NUL-terminated string until drop.
-        let value = unsafe { CStr::from_ptr(self.0) }.to_str().map_err(|_| "invalid native string")?;
+        let value = unsafe { CStr::from_ptr(self.0) }
+            .to_str()
+            .map_err(|_| "invalid native string")?;
         budget.bytes(value.len())?;
         Ok(value.to_owned())
     }
 }
 
 use ffi::{
-    DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY,
-    DUCKDB_TYPE_DUCKDB_TYPE_BIGINT as BIGINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB,
-    DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN,
-    DUCKDB_TYPE_DUCKDB_TYPE_DATE as DATE,
-    DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL as DECIMAL,
-    DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE as DOUBLE,
-    DUCKDB_TYPE_DUCKDB_TYPE_ENUM as ENUM,
-    DUCKDB_TYPE_DUCKDB_TYPE_FLOAT as FLOAT,
-    DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT as HUGEINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_INTEGER as INTEGER,
-    DUCKDB_TYPE_DUCKDB_TYPE_INTERVAL as INTERVAL,
-    DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST,
-    DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP,
-    DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT as SMALLINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL as SQLNULL,
-    DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT,
-    DUCKDB_TYPE_DUCKDB_TYPE_TIME as TIME,
-    DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS,
+    DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_BIGINT as BIGINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB, DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN,
+    DUCKDB_TYPE_DUCKDB_TYPE_DATE as DATE, DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL as DECIMAL,
+    DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE as DOUBLE, DUCKDB_TYPE_DUCKDB_TYPE_ENUM as ENUM,
+    DUCKDB_TYPE_DUCKDB_TYPE_FLOAT as FLOAT, DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT as HUGEINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_INTEGER as INTEGER, DUCKDB_TYPE_DUCKDB_TYPE_INTERVAL as INTERVAL,
+    DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST, DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP,
+    DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT as SMALLINT, DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL as SQLNULL,
+    DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT, DUCKDB_TYPE_DUCKDB_TYPE_TIME as TIME,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP as TIMESTAMP,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_MS as TIMESTAMP_MS,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_NS as TIMESTAMP_NS,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_S as TIMESTAMP_S,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ as TIMESTAMP_TZ,
-    DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT as UBIGINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT as UHUGEINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER as UINTEGER,
-    DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT as USMALLINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR as VARCHAR,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS, DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT as UBIGINT, DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT as UHUGEINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER as UINTEGER, DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT as USMALLINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT, DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR as VARCHAR,
 };
 
 fn type_label(ty: ffi::duckdb_type) -> &'static str {
     match ty {
         BOOLEAN => "boolean",
-        TINYINT | SMALLINT | INTEGER | BIGINT | UTINYINT | USMALLINT | UINTEGER | UBIGINT => "integer",
+        TINYINT | SMALLINT | INTEGER | BIGINT | UTINYINT | USMALLINT | UINTEGER | UBIGINT => {
+            "integer"
+        }
         FLOAT | DOUBLE | DECIMAL | HUGEINT | UHUGEINT => "number",
         DATE => "date",
         TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
@@ -408,7 +501,9 @@ fn decimal(raw: i128, scale: u8) -> String {
 }
 
 fn float(v: f64) -> Value {
-    serde_json::Number::from_f64(v).map(Value::Number).unwrap_or_else(|| Value::String(v.to_string()))
+    serde_json::Number::from_f64(v)
+        .map(Value::Number)
+        .unwrap_or_else(|| Value::String(v.to_string()))
 }
 
 // SAFETY contract: v is a live native flat vector of the requested physical
@@ -490,8 +585,12 @@ unsafe fn read_cell(
                 let n = ffi::duckdb_string_t_length(raw) as usize;
                 let p = ffi::duckdb_string_t_data(&mut raw);
                 let cost = if kind == BLOB {
-                    n.checked_mul(2).and_then(|n| n.checked_add(2)).ok_or("blob overflow")?
-                } else { n };
+                    n.checked_mul(2)
+                        .and_then(|n| n.checked_add(2))
+                        .ok_or("blob overflow")?
+                } else {
+                    n
+                };
                 budget.bytes(cost)?;
                 let bytes = if n == 0 {
                     &[][..]
@@ -525,8 +624,12 @@ unsafe fn read_cell(
                     )
                 } else {
                     let entry = scalar::<ffi::duckdb_list_entry>(v, row)?;
-                    (ffi::duckdb_list_vector_get_child(v), entry.offset, entry.length,
-                        ffi::duckdb_list_vector_get_size(v))
+                    (
+                        ffi::duckdb_list_vector_get_child(v),
+                        entry.offset,
+                        entry.length,
+                        ffi::duckdb_list_vector_get_size(v),
+                    )
                 };
                 let end = start.checked_add(count).ok_or("list length overflow")?;
                 if end > child_len || count > budget.values as ffi::idx_t {
@@ -541,7 +644,8 @@ unsafe fn read_cell(
             STRUCT => {
                 let mut object = Map::new();
                 for i in 0..ffi::duckdb_struct_type_child_count(ty.0) {
-                    let name = NativeString(ffi::duckdb_struct_type_child_name(ty.0, i)).copy(budget)?;
+                    let name =
+                        NativeString(ffi::duckdb_struct_type_child_name(ty.0, i)).copy(budget)?;
                     let child = ffi::duckdb_struct_vector_get_child(v, i);
                     let value = read_cell(child, row, len, budget, depth + 1)?;
                     if object.insert(name, value).is_some() {
@@ -560,7 +664,10 @@ unsafe fn read_cell(
                 if index >= ffi::duckdb_enum_dictionary_size(ty.0) as u64 {
                     return Err("invalid enum index");
                 }
-                json!(NativeString(ffi::duckdb_enum_dictionary_value(ty.0, index as ffi::idx_t)).copy(budget)?)
+                json!(
+                    NativeString(ffi::duckdb_enum_dictionary_value(ty.0, index as ffi::idx_t))
+                        .copy(budget)?
+                )
             }
             // Fail closed until union, UUID, TIME_TZ, BIT, BIGNUM and other
             // special representations have differential fixtures.
@@ -573,10 +680,17 @@ unsafe fn read_cell(
 mod tests {
     use super::*;
 
-    const LIMITS: Limits = Limits { rows: 5000, values: 20000, bytes: 100000 };
+    const LIMITS: Limits = Limits {
+        rows: 5000,
+        values: 20000,
+        bytes: 100000,
+    };
 
     fn query(conn: &mut Connection, sql: &str) -> Rows {
-        conn.prepare(sql).expect("prepare").query(&[], LIMITS).expect("query")
+        conn.prepare(sql)
+            .expect("prepare")
+            .query(&[], LIMITS)
+            .expect("query")
     }
 
     #[test]
@@ -586,18 +700,34 @@ mod tests {
         let mut conn = Connection::open(Some(&path)).expect("open");
         conn.execute_batch("CREATE TABLE t (id UBIGINT, s VARCHAR, b BLOB, d DOUBLE, n BIGINT); BEGIN TRANSACTION;").expect("setup");
         {
-            let mut insert = conn.prepare("INSERT INTO t VALUES (?, ?, ?, ?, ?)").expect("prepare insert");
-            insert.execute(&[
-                Param::U64(u64::MAX), Param::Text("a'\\; DROP TABLE t; --\0é"),
-                Param::Blob(&[0, 255, 16]), Param::F64(1.25), Param::Null,
-            ]).expect("bound insert");
+            let mut insert = conn
+                .prepare("INSERT INTO t VALUES (?, ?, ?, ?, ?)")
+                .expect("prepare insert");
+            insert
+                .execute(&[
+                    Param::U64(u64::MAX),
+                    Param::Text("a'\\; DROP TABLE t; --\0é"),
+                    Param::Blob(&[0, 255, 16]),
+                    Param::F64(1.25),
+                    Param::Null,
+                ])
+                .expect("bound insert");
             assert!(insert.execute(&[Param::I64(1)]).is_err());
         }
         conn.execute_batch("COMMIT; BEGIN TRANSACTION; INSERT INTO t VALUES (1, 'rollback', NULL, 0, 0); ROLLBACK;").expect("transaction");
         drop(conn);
         let mut conn = Connection::open(Some(&path)).expect("reopen");
         let rows = query(&mut conn, "SELECT * FROM t");
-        assert_eq!(rows.rows, vec![vec![json!(u64::MAX), json!("a'\\; DROP TABLE t; --\0é"), json!("0x00ff10"), json!(1.25), Value::Null]]);
+        assert_eq!(
+            rows.rows,
+            vec![vec![
+                json!(u64::MAX),
+                json!("a'\\; DROP TABLE t; --\0é"),
+                json!("0x00ff10"),
+                json!(1.25),
+                Value::Null
+            ]]
+        );
         drop(conn);
         root.close().expect("database resources released");
     }
@@ -606,27 +736,81 @@ mod tests {
     fn nested_temporal_exact_numbers_and_multichunk() {
         let mut conn = Connection::open(None).expect("open");
         let rows = query(&mut conn, "SELECT 170141183460469231731687303715884105727::HUGEINT AS h, 340282366920938463463374607431768211455::UHUGEINT AS u, '-123456789012345678901234567890.1234'::DECIMAL(34,4) AS d, DATE '1970-01-02' AS day, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, TIME '00:00:00.000001' AS tm, INTERVAL '1 month 2 days 3 microseconds' AS duration, {'a': [1, NULL, 3], 'b': 'hello'} AS nested, [1, NULL]::INTEGER[2] AS arr, MAP {'x': 5, 'y': NULL} AS map");
-        assert_eq!(rows.rows[0], vec![
-            json!(i128::MAX.to_string()), json!(u128::MAX.to_string()), json!("-123456789012345678901234567890.1234"),
-            json!(1), json!(1), json!(1), json!({"months":1,"days":2,"nanos":3000}),
-            json!({"a":[1,null,3],"b":"hello"}), json!([1,null]),
-            json!([{"key":"x","value":5},{"key":"y","value":null}]),
-        ]);
+        assert_eq!(
+            rows.rows[0],
+            vec![
+                json!(i128::MAX.to_string()),
+                json!(u128::MAX.to_string()),
+                json!("-123456789012345678901234567890.1234"),
+                json!(1),
+                json!(1),
+                json!(1),
+                json!({"months":1,"days":2,"nanos":3000}),
+                json!({"a":[1,null,3],"b":"hello"}),
+                json!([1, null]),
+                json!([{"key":"x","value":5},{"key":"y","value":null}]),
+            ]
+        );
         let rows = query(&mut conn, "SELECT i FROM range(4097) t(i) ORDER BY i");
         assert_eq!(rows.rows.len(), 4097);
         assert_eq!(rows.rows[4096], vec![json!(4096)]);
-        assert_eq!(query(&mut conn, "SELECT 1 AS x WHERE false").columns[0].name, "x");
+        assert_eq!(
+            query(&mut conn, "SELECT 1 AS x WHERE false").columns[0].name,
+            "x"
+        );
+    }
+
+    #[test]
+    fn constant_and_selected_nested_vectors() {
+        let mut conn = Connection::open(None).expect("open");
+        let rows = query(
+            &mut conn,
+            "SELECT 42 AS c, {'a': [1, NULL, 3]} AS nested, i % 3 AS k \
+             FROM range(4100) t(i) WHERE i % 2 = 1 ORDER BY i",
+        );
+        assert_eq!(rows.rows.len(), 2050);
+        for (index, row) in rows.rows.iter().enumerate() {
+            assert_eq!(
+                row,
+                &vec![
+                    json!(42),
+                    json!({"a":[1,null,3]}),
+                    json!((2 * index + 1) % 3),
+                ]
+            );
+        }
     }
 
     #[test]
     fn bounds_and_recovery() {
         let mut conn = Connection::open(None).expect("open");
-        assert!(conn.prepare("SELECT i FROM range(2) t(i)").expect("prepare")
-            .query(&[], Limits { rows: 1, ..LIMITS }).is_err());
-        assert!(conn.prepare("SELECT repeat('a', 100)").expect("prepare")
-            .query(&[], Limits { bytes: 10, ..LIMITS }).is_err());
-        assert!(conn.prepare("SELECT [1,2,3,4]").expect("prepare")
-            .query(&[], Limits { values: 3, ..LIMITS }).is_err());
+        assert!(conn
+            .prepare("SELECT i FROM range(2) t(i)")
+            .expect("prepare")
+            .query(&[], Limits { rows: 1, ..LIMITS })
+            .is_err());
+        assert!(conn
+            .prepare("SELECT repeat('a', 100)")
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: 10,
+                    ..LIMITS
+                }
+            )
+            .is_err());
+        assert!(conn
+            .prepare("SELECT [1,2,3,4]")
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    values: 3,
+                    ..LIMITS
+                }
+            )
+            .is_err());
         assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
     }
 
@@ -640,12 +824,14 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let start = Instant::now();
-                while !finished.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+                while !finished.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10)
+                {
                     std::thread::sleep(Duration::from_millis(10));
                     handle.interrupt();
                 }
             });
-            let result = conn.prepare("SELECT sum(sin(i::DOUBLE)) FROM range(1000000000) t(i)")
+            let result = conn
+                .prepare("SELECT sum(sin(i::DOUBLE)) FROM range(1000000000) t(i)")
                 .and_then(|mut statement| statement.query(&[], LIMITS));
             finished.store(true, Ordering::Release);
             assert!(result.is_err());
