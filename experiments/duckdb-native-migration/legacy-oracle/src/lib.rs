@@ -230,3 +230,13 @@ fn negative_temporal_and_duplicate_alias_projection() {
 fn nonfinite_float_projection() {
     compare_in_memory("SELECT 'NaN'::FLOAT AS n, 'Infinity'::DOUBLE AS p, '-Infinity'::DOUBLE AS m");
 }
+
+#[test]
+fn union_projection() {
+    compare_in_memory("SELECT CASE WHEN i % 3 = 0 THEN union_value(n := 42)::UNION(n INTEGER, s VARCHAR) WHEN i % 3 = 1 THEN union_value(s := 'text')::UNION(n INTEGER, s VARCHAR) ELSE NULL::UNION(n INTEGER, s VARCHAR) END AS u FROM range(4100) t(i) ORDER BY i");
+}
+
+#[test]
+fn nested_union_projection() {
+    compare_in_memory("SELECT {'u': union_value(n := [1, NULL, 3])::UNION(n INTEGER[], s VARCHAR)} AS nested FROM range(8)");
+}
