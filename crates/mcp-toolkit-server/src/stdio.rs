@@ -16,12 +16,12 @@
 //! * **MCP Transport**: <https://modelcontextprotocol.io/specification/2026-07-28/basic/transports>
 //! * RMCP owns current request-metadata and legacy initialize lifecycle selection.
 
-use std::fmt;
+use std::{fmt, num::NonZeroUsize};
 
 use rmcp::{
     serve_server,
     service::{QuitReason, ServerInitializeError},
-    transport::stdio,
+    transport::{async_rw::AsyncRwTransport, stdio},
     ServerHandler,
 };
 
@@ -67,7 +67,9 @@ impl From<tokio::task::JoinError> for StdioServeError {
 /// Opinionated builder for serving a process-local stdio MCP server.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct StdioServerBuilder {}
+pub struct StdioServerBuilder {
+    max_line_length: Option<NonZeroUsize>,
+}
 
 impl StdioServerBuilder {
     /// Builds a stdio server builder.
@@ -82,6 +84,18 @@ impl StdioServerBuilder {
     /// This function does not panic.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Overrides RMCP's incoming stdio frame limit in bytes, including the LF.
+    ///
+    /// With no override, RMCP's existing default remains in force. A longer
+    /// incoming line is discarded without a JSON-RPC response, and reading
+    /// resumes at the next line. Passing `usize::MAX` is effectively unbounded.
+    /// This does not limit outgoing messages.
+    #[must_use]
+    pub fn with_max_line_length(mut self, max_line_length: NonZeroUsize) -> Self {
+        self.max_line_length = Some(max_line_length);
+        self
     }
 
     /// Serves an MCP server over stdio and waits until the service exits.
@@ -101,7 +115,15 @@ impl StdioServerBuilder {
     where
         S: ServerHandler,
     {
-        serve_stdio(server).await
+        if let Some(limit) = self.max_line_length {
+            let (input, output) = stdio();
+            let transport =
+                AsyncRwTransport::new_server(input, output).with_max_line_length(limit.get());
+            let service = serve_server(server, transport).await?;
+            Ok(service.waiting().await?)
+        } else {
+            serve_stdio(server).await
+        }
     }
 }
 

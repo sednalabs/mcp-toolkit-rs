@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use curated_stdio_intent_server::{IntentServer, IntentServerConfig};
 use mcp_toolkit::client_config::{render_executable_client_config, ClientConfigFormat};
 use mcp_toolkit::doctor::inspect_project;
@@ -31,9 +33,20 @@ async fn main() -> MainResult<()> {
 
 async fn serve() -> MainResult<()> {
     let server = IntentServer::new(IntentServerConfig::from_env())?;
-    mcp_toolkit::server::stdio::StdioServerBuilder::new()
-        .serve(server)
-        .await?;
+    let mut builder = mcp_toolkit::server::stdio::StdioServerBuilder::new();
+    match std::env::var("EXAMPLE_MCP_STDIO_MAX_LINE_BYTES") {
+        Ok(value) => {
+            let limit = value
+                .parse::<NonZeroUsize>()
+                .map_err(|_| "EXAMPLE_MCP_STDIO_MAX_LINE_BYTES must be a positive integer")?;
+            builder = builder.with_max_line_length(limit);
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("EXAMPLE_MCP_STDIO_MAX_LINE_BYTES must be a positive integer".into());
+        }
+    }
+    builder.serve(server).await?;
     Ok(())
 }
 
