@@ -199,3 +199,34 @@ fn multichunk_projection() {
 fn empty_projection() {
     compare_in_memory("SELECT 1 AS x WHERE false");
 }
+
+#[test]
+fn session_memory_setting_matches_existing_backend() {
+    let root = tempfile::tempdir().expect("database root");
+    let old = Legacy::open(root.path().join("old.duckdb")).expect("legacy session");
+    old.execute_batch("PRAGMA memory_limit='64MB';")
+        .expect("legacy memory limit");
+    let mut new = Connection::open_session(&root.path().join("new.duckdb"), 64)
+        .expect("native session");
+    compare(&old, &mut new, "SELECT current_setting('memory_limit') AS memory_limit");
+    // The application consumes schema introspection, a count and a paginated result.
+    let sql = "CREATE TABLE t (i BIGINT NOT NULL, s VARCHAR); INSERT INTO t VALUES (1, 'first'), (2, NULL);";
+    old.execute_batch(sql).expect("legacy fixture");
+    new.execute_batch(sql).expect("native fixture");
+    compare(&old, &mut new, "PRAGMA table_info('t')");
+    compare(&old, &mut new, "SELECT COUNT(*) AS row_count_total FROM (SELECT i,s FROM t) AS scratchpad_query");
+    compare(&old, &mut new, "SELECT * FROM (SELECT i,s FROM t ORDER BY i) AS scratchpad_query LIMIT 1 OFFSET 1");
+    drop(old);
+    drop(new);
+    root.close().expect("session resources released");
+}
+
+#[test]
+fn negative_temporal_and_duplicate_alias_projection() {
+    compare_in_memory("SELECT DATE '1969-12-31' AS d, TIMESTAMP '1969-12-31 23:59:59.999999' AS d, 42 AS d");
+}
+
+#[test]
+fn nonfinite_float_projection() {
+    compare_in_memory("SELECT 'NaN'::FLOAT AS n, 'Infinity'::DOUBLE AS p, '-Infinity'::DOUBLE AS m");
+}
