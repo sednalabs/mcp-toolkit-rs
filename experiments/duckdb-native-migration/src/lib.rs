@@ -298,23 +298,33 @@ impl NativeResult {
                 if size > limits.rows.saturating_sub(output.rows.len()) as ffi::idx_t {
                     return Err("row budget exceeded");
                 }
+                let row_count = usize::try_from(size).map_err(|_| "row count overflow")?;
+                let column_count =
+                    usize::try_from(columns).map_err(|_| "column count overflow")?;
+                // Charge at least one value per row and one per cell before
+                // allocating a normalization vector or Rust row storage.
+                let minimum = column_count
+                    .checked_add(1)
+                    .and_then(|width| width.checked_mul(row_count))
+                    .ok_or("value budget exceeded")?;
+                if minimum > budget.values {
+                    return Err("value budget exceeded");
+                }
+                budget.values -= row_count;
                 let selection = Selection::identity(size)?;
-                let mut flat = Vec::new();
+                let mut projected = Vec::new();
+                projected.resize_with(row_count, Vec::new);
+                // Decode one normalized column at a time. Holding every
+                // duplicate native vector until the end of the chunk would
+                // unnecessarily amplify native allocations for wide results.
                 for col in 0..columns {
                     let source = ffi::duckdb_data_chunk_get_vector(chunk.0, col);
-                    flat.push(Flat::copy(source, &selection, size)?);
-                }
-                for row in 0..size {
-                    if output.rows.len() >= limits.rows {
-                        return Err("row budget exceeded");
+                    let flat = Flat::copy(source, &selection, size)?;
+                    for (row, values) in projected.iter_mut().enumerate() {
+                        values.push(read_cell(flat.0, row as ffi::idx_t, size, &mut budget, 0)?);
                     }
-                    budget.value()?;
-                    let mut values = Vec::new();
-                    for vector in &flat {
-                        values.push(read_cell(vector.0, row, size, &mut budget, 0)?);
-                    }
-                    output.rows.push(values);
                 }
+                output.rows.extend(projected);
             }
         }
         Ok(output)
@@ -545,7 +555,11 @@ unsafe fn read_cell(
         let kind = ffi::duckdb_get_type_id(ty.0);
         Ok(match kind {
             SQLNULL => Value::Null,
-            BOOLEAN => json!(scalar::<bool>(v, row)?),
+            BOOLEAN => match scalar::<u8>(v, row)? {
+                0 => Value::Bool(false),
+                1 => Value::Bool(true),
+                _ => return Err("invalid native boolean"),
+            },
             TINYINT => json!(scalar::<i8>(v, row)?),
             SMALLINT => json!(scalar::<i16>(v, row)?),
             INTEGER => json!(scalar::<i32>(v, row)?),
@@ -812,6 +826,39 @@ mod tests {
             )
             .is_err());
         assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+
+    #[test]
+    fn rectangular_budget_and_null_boolean_projection() {
+        let mut conn = Connection::open(None).expect("open");
+        let sql = "SELECT i, i % 2 = 0 AS even, NULL::BOOLEAN AS missing \
+                   FROM range(10) t(i)";
+        // Three metadata entries plus ten rows with three cells each.
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    values: 42,
+                    ..LIMITS
+                }
+            )
+            .is_err());
+        let rows = conn
+            .prepare(sql)
+            .expect("prepare after rejected result")
+            .query(
+                &[],
+                Limits {
+                    values: 43,
+                    ..LIMITS
+                },
+            )
+            .expect("exact rectangular budget");
+        for (i, row) in rows.rows.iter().enumerate() {
+            assert_eq!(row, &vec![json!(i), json!(i % 2 == 0), Value::Null]);
+        }
     }
 
     #[test]
