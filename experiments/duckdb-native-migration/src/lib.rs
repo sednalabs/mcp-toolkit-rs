@@ -471,7 +471,7 @@ fn type_label(ty: ffi::duckdb_type) -> &'static str {
         DATE => "date",
         TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
         TIME | TIME_NS => "time",
-        BLOB => "binary",
+        BLOB => "blob",
         LIST | ARRAY | STRUCT | MAP | ENUM => "json",
         _ => "string",
     }
