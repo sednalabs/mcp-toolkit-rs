@@ -143,6 +143,22 @@ impl Connection {
         })
     }
 
+    /// Opens a scratchpad database and applies its existing memory limit before use.
+    ///
+    /// # Errors
+    /// Rejects a zero memory limit, a failed database open, or a failed pragma.
+    /// # Security
+    /// The limit is an operator-supplied integer, not caller SQL. SQL admission
+    /// and session ownership remain outside the native adapter.
+    pub fn open_session(path: &Path, max_memory_mb: usize) -> Result<Self> {
+        if max_memory_mb == 0 {
+            return Err("memory limit must be greater than zero");
+        }
+        let mut conn = Self::open(Some(path))?;
+        conn.execute_batch(&format!("PRAGMA memory_limit='{max_memory_mb}MB';"))?;
+        Ok(conn)
+    }
+
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(Arc::clone(&self.inner))
     }
@@ -299,8 +315,7 @@ impl NativeResult {
                     return Err("row budget exceeded");
                 }
                 let row_count = usize::try_from(size).map_err(|_| "row count overflow")?;
-                let column_count =
-                    usize::try_from(columns).map_err(|_| "column count overflow")?;
+                let column_count = usize::try_from(columns).map_err(|_| "column count overflow")?;
                 // Charge at least one value per row and one per cell before
                 // allocating a normalization vector or Rust row storage.
                 let minimum = column_count
@@ -859,6 +874,69 @@ mod tests {
         for (i, row) in rows.rows.iter().enumerate() {
             assert_eq!(row, &vec![json!(i), json!(i % 2 == 0), Value::Null]);
         }
+    }
+
+    #[test]
+    fn session_bootstrap_metadata_and_repeated_ingest() {
+        let root = tempfile::tempdir().expect("temporary database root");
+        let path = root.path().join("session.duckdb");
+        assert!(Connection::open_session(&path, 0).is_err());
+        assert!(!path.exists());
+        let mut conn = Connection::open_session(&path, 64).expect("bounded session");
+        let setting = query(&mut conn, "SELECT current_setting('memory_limit')");
+        assert!(setting.rows[0][0].as_str().is_some());
+        conn.execute_batch("CREATE TABLE t (i BIGINT NOT NULL, s VARCHAR); BEGIN TRANSACTION;")
+            .expect("setup");
+        {
+            let mut insert = conn.prepare("INSERT INTO t VALUES (?, ?)").expect("insert");
+            insert
+                .execute(&[Param::I64(1), Param::Text("first")])
+                .expect("first row");
+            insert
+                .execute(&[Param::I64(2), Param::Null])
+                .expect("second row");
+            assert!(insert.execute(&[Param::I64(3)]).is_err());
+        }
+        conn.execute_batch("COMMIT;").expect("commit");
+        let metadata = conn
+            .prepare(
+                "SELECT column_name, data_type, is_nullable \
+                 FROM information_schema.columns \
+                 WHERE table_schema = ?1 AND table_name = ?2 \
+                 ORDER BY ordinal_position LIMIT 32",
+            )
+            .expect("metadata")
+            .query(&[Param::Text("main"), Param::Text("t")], LIMITS)
+            .expect("metadata rows");
+        assert_eq!(
+            metadata.rows,
+            vec![
+                vec![json!("i"), json!("BIGINT"), json!("NO")],
+                vec![json!("s"), json!("VARCHAR"), json!("YES")],
+            ]
+        );
+        let info = query(&mut conn, "PRAGMA table_info('t')");
+        assert_eq!(info.rows.len(), 2);
+        assert_eq!(info.rows[0][1], json!("i"));
+        assert_eq!(info.rows[1][2], json!("VARCHAR"));
+        assert_eq!(
+            query(&mut conn, "SELECT COUNT(*) FROM t").rows,
+            vec![vec![json!(2)]]
+        );
+        let page = query(
+            &mut conn,
+            "SELECT * FROM (SELECT i, s FROM t ORDER BY i) AS scratchpad_query LIMIT 1 OFFSET 1",
+        );
+        assert_eq!(page.rows, vec![vec![json!(2), Value::Null]]);
+        drop(conn);
+        let mut conn = Connection::open_session(&path, 64).expect("reopen bounded session");
+        assert_eq!(
+            query(&mut conn, "SELECT current_setting('memory_limit')"),
+            setting
+        );
+        conn.execute_batch("DROP TABLE t;").expect("drop table");
+        drop(conn);
+        root.close().expect("database resources released");
     }
 
     #[test]
