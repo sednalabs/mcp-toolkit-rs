@@ -49,3 +49,22 @@ jobs:
         if: always()
         working-directory: experiments/duckdb-native-migration
         run: cargo +1.100.0 fmt --all --check
+      - name: Compare candidate with the existing binding and database files
+        working-directory: experiments/duckdb-native-migration/legacy-oracle
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/experiments/duckdb-native-migration/target
+        run: |
+          set -euo pipefail
+          cp ../../../Cargo.lock Cargo.lock
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-legacy-oracle.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          seed = tomllib.loads(Path("../../../Cargo.lock").read_text())
+          def engine(lock):
+              return [(p["version"], p["checksum"]) for p in lock["package"] if p["name"] == "libduckdb-sys"]
+          assert engine(lock) == engine(seed) and len(engine(lock)) == 1
+          PY
+          cargo +1.100.0 test --locked -- --nocapture
