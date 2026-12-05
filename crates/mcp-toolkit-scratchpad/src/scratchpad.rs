@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::backend::{Param, ScratchpadConnection as Connection};
 use mcp_toolkit_observability::{emit_event, safe_error, safe_text, EventContext, Level};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 use super::error::ScratchpadError;
 use super::sql_safety::{lexical_sql_surface, validate_scratchpad_sql};
@@ -2090,6 +2090,7 @@ fn contract_elapsed_ms(elapsed_millis: u128) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use std::fs;
     use std::time::SystemTime;
 
