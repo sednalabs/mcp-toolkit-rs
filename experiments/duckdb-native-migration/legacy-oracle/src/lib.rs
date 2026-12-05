@@ -159,19 +159,43 @@ fn bidirectional_storage_and_projection() {
     let old = Legacy::open(&path).expect("legacy reopen of native-written file");
     assert_eq!(old.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
     assert_eq!(old.query_row("SELECT s FROM t WHERE i=2", [], |r| r.get::<_, String>(0)).unwrap(), "new");
-    let mut new = Connection::open(None).unwrap();
-    let cases = [
-        "SELECT true AS b, -123::BIGINT AS i, 18446744073709551615::UBIGINT AS u, 1.25::DOUBLE AS d, 'text' AS s, from_hex('00FF') AS blob, NULL::INTEGER AS n",
-        "SELECT DATE '1970-01-02' AS day, TIME '00:00:00.000001' AS tm, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, INTERVAL '1 month 2 days 3 microseconds' AS duration",
-        "SELECT 1234.5600::DECIMAL(18,4) AS d, 170141183460469231731687303715884105727::HUGEINT AS h",
-        "SELECT {'a': [1, NULL, 3], 'b': 'hello'} AS nested, [1, NULL]::INTEGER[2] AS arr, MAP {'x': 5, 'y': NULL} AS m",
-        "SELECT 42 AS c, {'a': [1, NULL, 3]} AS nested, i % 3 AS k FROM range(4100) t(i) WHERE i % 2 = 1 ORDER BY i",
-        "SELECT 1 AS x WHERE false",
-    ];
-    for sql in cases {
-        compare(&old, &mut new, sql);
-    }
     drop(old);
-    drop(new);
     dir.close().expect("all database resources released");
+}
+
+// Separate cases ensure a single incompatibility cannot hide the other results.
+fn compare_in_memory(sql: &str) {
+    let old = Legacy::open_in_memory().expect("legacy open");
+    let mut new = Connection::open(None).expect("native open");
+    compare(&old, &mut new, sql);
+}
+
+#[test]
+fn scalar_projection() {
+    compare_in_memory("SELECT true AS b, -123::BIGINT AS i, 18446744073709551615::UBIGINT AS u, 1.25::DOUBLE AS d, 'text' AS s, from_hex('00FF') AS blob, NULL::INTEGER AS n");
+}
+
+#[test]
+fn temporal_projection() {
+    compare_in_memory("SELECT DATE '1970-01-02' AS day, TIME '00:00:00.000001' AS tm, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, INTERVAL '1 month 2 days 3 microseconds' AS duration");
+}
+
+#[test]
+fn exact_number_projection() {
+    compare_in_memory("SELECT 1234.5600::DECIMAL(18,4) AS d, 170141183460469231731687303715884105727::HUGEINT AS h");
+}
+
+#[test]
+fn nested_projection() {
+    compare_in_memory("SELECT {'a': [1, NULL, 3], 'b': 'hello'} AS nested, [1, NULL]::INTEGER[2] AS arr, MAP {'x': 5, 'y': NULL} AS m");
+}
+
+#[test]
+fn multichunk_projection() {
+    compare_in_memory("SELECT 42 AS c, {'a': [1, NULL, 3]} AS nested, i % 3 AS k FROM range(4100) t(i) WHERE i % 2 = 1 ORDER BY i");
+}
+
+#[test]
+fn empty_projection() {
+    compare_in_memory("SELECT 1 AS x WHERE false");
 }
