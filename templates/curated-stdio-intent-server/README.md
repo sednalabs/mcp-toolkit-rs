@@ -100,3 +100,14 @@ and emits the public `read_only` default, not values inherited from your shell.
 connectivity. For JSON config or a fixed read-only service with no profile setting,
 reuse `render_executable_client_config` with `McpServersJson` and an empty
 environment slice instead of maintaining handwritten JSON.
+
+## Optional incoming line bound
+
+Use `StdioServerBuilder::with_max_line_length(NonZeroUsize)` to set a
+service-specific incoming frame limit without replacing the toolkit's stdio
+startup path. The template exposes this as
+`EXAMPLE_MCP_STDIO_MAX_LINE_BYTES` (a positive byte count including the final
+LF). Leave it unset to retain the pinned RMCP default. Over-limit input is
+discarded through its next LF without a request response; subsequent valid
+requests still work. The setting neither limits outgoing response size nor
+replaces authorization, transport access control, or tool input validation.
