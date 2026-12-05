@@ -12,9 +12,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use duckdb::arrow::datatypes::DataType as DuckDataType;
-use duckdb::types::Value as DuckValue;
-use duckdb::{params_from_iter, Connection};
+use super::backend::{Param, ScratchpadConnection as Connection};
 use mcp_toolkit_observability::{emit_event, safe_error, safe_text, EventContext, Level};
 use serde_json::{json, Map, Value};
 
@@ -66,24 +64,9 @@ impl ScratchpadEngine for DuckDbEngine {
             ));
         }
 
-        let conn = Connection::open(&config.database_path).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to open duckdb database {}: {err}",
-                config.database_path.display()
-            ))
-        })?;
-
-        conn.execute_batch(&format!(
-            "PRAGMA memory_limit='{}MB';",
-            config.max_memory_mb
-        ))
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to apply duckdb memory limit pragma: {err}"
-            ))
-        })?;
-
-        Ok(conn)
+        Connection::open_session(&config.database_path, config.max_memory_mb).map_err(|err| {
+            ScratchpadError::ScratchpadEngine(format!("failed to initialize duckdb session: {err}"))
+        })
     }
 
     fn probe(&self) -> Result<(), ScratchpadError> {
@@ -753,38 +736,12 @@ impl ScratchpadSessionManager {
              ORDER BY table_schema, table_name
              LIMIT {limit}"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to prepare scratchpad table inventory query: {err}"
-            ))
-        })?;
-        let mut rows = stmt.query([]).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to execute scratchpad table inventory query: {err}"
-            ))
-        })?;
-
+        let rows = conn.query(&sql, &[]).map_err(engine_error)?;
         let mut tables = Vec::new();
-        while let Some(row) = rows.next().map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to read scratchpad table inventory row: {err}"
-            ))
-        })? {
-            let schema = row.get::<_, String>(0).map_err(|err| {
-                ScratchpadError::ScratchpadEngine(format!(
-                    "failed to decode scratchpad table schema: {err}"
-                ))
-            })?;
-            let name = row.get::<_, String>(1).map_err(|err| {
-                ScratchpadError::ScratchpadEngine(format!(
-                    "failed to decode scratchpad table name: {err}"
-                ))
-            })?;
-            let table_type = row.get::<_, String>(2).map_err(|err| {
-                ScratchpadError::ScratchpadEngine(format!(
-                    "failed to decode scratchpad table type: {err}"
-                ))
-            })?;
+        for row in rows.rows {
+            let schema = row_text(&row, 0)?.to_owned();
+            let name = row_text(&row, 1)?.to_owned();
+            let table_type = row_text(&row, 2)?.to_owned();
             let (column_count, columns, columns_truncated) = fetch_table_column_preview(
                 &conn,
                 &schema,
@@ -1506,32 +1463,28 @@ impl ScratchpadSessionManager {
 
         if !rows.is_empty() {
             let insert_sql = insert_sql(table_name, columns);
-            let mut stmt = match conn.prepare(&insert_sql) {
-                Ok(stmt) => stmt,
-                Err(err) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(ScratchpadError::ScratchpadEngine(format!(
-                        "failed to prepare scratchpad insert statement: {err}"
-                    )));
+            let result = conn.with_statement(&insert_sql, |stmt| {
+                for row in rows {
+                    let values = columns
+                        .iter()
+                        .map(|column| {
+                            json_value_to_ingest_value(
+                                row.get(&column.name),
+                                column.logical_type.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let params = values.iter().map(IngestValue::as_param).collect::<Vec<_>>();
+                    stmt.execute(&params)?;
                 }
-            };
-
-            for row in rows {
-                let values = columns
-                    .iter()
-                    .map(|column| {
-                        json_value_to_duck_value(
-                            row.get(&column.name),
-                            column.logical_type.as_str(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Err(err) = stmt.execute(params_from_iter(values.iter())) {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(ScratchpadError::ScratchpadEngine(format!(
-                        "failed to insert scratchpad row into '{table_name}': {err}"
-                    )));
-                }
+                Ok(())
+            });
+            if let Err(err) = result {
+                // The prepared statement and exclusive borrow are gone before rollback.
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(ScratchpadError::ScratchpadEngine(format!(
+                    "failed to insert scratchpad rows into '{table_name}': {err}"
+                )));
             }
         }
 
@@ -1585,7 +1538,7 @@ enum InterruptReason {
 }
 
 fn spawn_interrupt_watcher(
-    interrupt_handle: Arc<duckdb::InterruptHandle>,
+    interrupt_handle: super::native::InterruptHandle,
     stop_flag: Arc<AtomicBool>,
     hooks: ScratchpadExecutionHooks,
 ) -> JoinHandle<Option<InterruptReason>> {
@@ -1644,82 +1597,40 @@ fn quote_ident(identifier: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, ScratchpadError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT 1
-             FROM information_schema.tables
-             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
-               AND table_name = ?1
-             LIMIT 1",
-        )
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to prepare scratchpad table existence query: {err}"
-            ))
-        })?;
-    let mut rows = stmt.query([table_name]).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to execute scratchpad table existence query: {err}"
-        ))
-    })?;
-    Ok(rows
-        .next()
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to read scratchpad table existence row: {err}"
-            ))
-        })?
-        .is_some())
+fn engine_error(err: &'static str) -> ScratchpadError {
+    ScratchpadError::ScratchpadEngine(err.to_owned())
 }
 
-fn table_row_count(conn: &Connection, table_name: &str) -> Result<usize, ScratchpadError> {
-    let sql = format!("SELECT COUNT(*) FROM {}", quote_ident(table_name));
-    let mut stmt = conn.prepare(&sql).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to prepare scratchpad row count query for '{table_name}': {err}"
-        ))
-    })?;
-    let row_count_raw = stmt
-        .query_row([], |row| row.get::<_, i64>(0))
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to query row count for scratchpad table '{table_name}': {err}"
-            ))
-        })?;
-    usize::try_from(row_count_raw).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "invalid row count for scratchpad table '{table_name}': {err}"
-        ))
+fn row_text(row: &[Value], index: usize) -> Result<&str, ScratchpadError> {
+    row.get(index).and_then(Value::as_str).ok_or_else(|| {
+        ScratchpadError::ScratchpadEngine("invalid scratchpad metadata cell".into())
     })
 }
 
-fn query_row_count(conn: &Connection, sql: &str) -> Result<usize, ScratchpadError> {
-    let mut stmt = conn.prepare(sql).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to prepare scratchpad row-count query: {err}"
-        ))
-    })?;
-    let mut rows = stmt.query([]).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to execute scratchpad row-count query: {err}"
-        ))
-    })?;
-    let Some(row) = rows.next().map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to fetch scratchpad row-count row: {err}"
-        ))
-    })?
-    else {
-        return Ok(0);
-    };
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, ScratchpadError> {
+    let rows = conn.query(
+        "SELECT 1 FROM information_schema.tables
+         WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+           AND table_name = ?1 LIMIT 1",
+        &[Param::Text(table_name)],
+    ).map_err(engine_error)?;
+    Ok(!rows.rows.is_empty())
+}
 
-    let value = row.get_ref(0).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to decode scratchpad row-count value: {err}"
-        ))
-    })?;
-    Ok(duck_value_to_usize(DuckValue::from(value)))
+fn table_row_count(conn: &Connection, table_name: &str) -> Result<usize, ScratchpadError> {
+    query_row_count(conn, &format!("SELECT COUNT(*) FROM {}", quote_ident(table_name)))
+}
+
+fn count_value(rows: &super::native::Rows) -> Result<usize, ScratchpadError> {
+    rows.rows.first().and_then(|row| row.first()).and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
+            ScratchpadError::ScratchpadEngine("invalid scratchpad row count".into())
+        })
+}
+
+fn query_row_count(conn: &Connection, sql: &str) -> Result<usize, ScratchpadError> {
+    let rows = conn.query(sql, &[]).map_err(engine_error)?;
+    count_value(&rows)
 }
 
 type ScratchpadQueryRows = (Vec<ScratchpadTableColumnInfo>, Vec<Map<String, Value>>);
@@ -1728,52 +1639,19 @@ fn execute_duckdb_query_rows(
     conn: &Connection,
     sql: &str,
 ) -> Result<ScratchpadQueryRows, ScratchpadError> {
-    let mut stmt = conn.prepare(sql).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!("failed to prepare scratchpad query: {err}"))
-    })?;
-    let mut rows = stmt.query([]).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!("failed to execute scratchpad query: {err}"))
-    })?;
-
-    let stmt_ref = rows
-        .as_ref()
-        .ok_or_else(|| ScratchpadError::Internal("missing scratchpad statement metadata".into()))?;
-    let column_count = stmt_ref.column_count();
-    let column_names = dedupe_column_names(stmt_ref.column_names());
-    let column_types = (0..column_count)
-        .map(|idx| stmt_ref.column_type(idx))
-        .collect::<Vec<_>>();
-    let columns = (0..column_count)
-        .map(|idx| ScratchpadTableColumnInfo {
-            name: column_names
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| format!("column_{}", idx + 1)),
-            logical_type: duckdb_arrow_type_to_logical_type(&column_types[idx]).to_string(),
+    let result = conn.query(sql, &[]).map_err(engine_error)?;
+    let column_names = dedupe_column_names(result.columns.iter().map(|c| c.name.clone()).collect());
+    let columns = result.columns.iter().zip(&column_names).map(|(column, name)| {
+        ScratchpadTableColumnInfo {
+            name: name.clone(),
+            logical_type: column.logical_type.to_owned(),
             nullable: true,
-        })
-        .collect::<Vec<_>>();
-
-    let mut projected_rows = Vec::new();
-    while let Some(row) = rows.next().map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!("failed to fetch scratchpad query row: {err}"))
-    })? {
-        let mut projected = Map::new();
-        for (idx, column_name) in column_names.iter().enumerate().take(column_count) {
-            let value = row.get_ref(idx).map_err(|err| {
-                ScratchpadError::ScratchpadEngine(format!(
-                    "failed to decode scratchpad column value: {err}"
-                ))
-            })?;
-            projected.insert(
-                column_name.clone(),
-                duck_value_to_json(DuckValue::from(value)),
-            );
         }
-        projected_rows.push(projected);
-    }
-
-    Ok((columns, projected_rows))
+    }).collect();
+    let rows = result.rows.into_iter().map(|row| {
+        column_names.iter().cloned().zip(row).collect::<Map<String, Value>>()
+    }).collect();
+    Ok((columns, rows))
 }
 
 fn dedupe_column_names(raw: Vec<String>) -> Vec<String> {
@@ -1880,34 +1758,10 @@ fn validate_append_target_columns(
     columns: &[ScratchpadIngestColumn],
 ) -> Result<(), ScratchpadError> {
     let pragma_sql = format!("PRAGMA table_info('{table_name}')");
-    let mut stmt = conn.prepare(&pragma_sql).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to inspect existing table '{table_name}': {err}"
-        ))
-    })?;
-    let mut rows = stmt.query([]).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to read table schema for '{table_name}': {err}"
-        ))
-    })?;
-
+    let rows = conn.query(&pragma_sql, &[]).map_err(engine_error)?;
     let mut existing_columns = Vec::new();
-    while let Some(row) = rows.next().map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to fetch table schema row for '{table_name}': {err}"
-        ))
-    })? {
-        let name = row.get::<_, String>(1).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to decode table column metadata for '{table_name}': {err}"
-            ))
-        })?;
-        let data_type = row.get::<_, String>(2).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to decode table column type metadata for '{table_name}': {err}"
-            ))
-        })?;
-        existing_columns.push((name, data_type));
+    for row in rows.rows {
+        existing_columns.push((row_text(&row, 1)?.to_owned(), row_text(&row, 2)?.to_owned()));
     }
 
     if existing_columns.is_empty() {
@@ -1975,75 +1829,23 @@ fn fetch_table_column_preview(
     table_name: &str,
     max_columns: usize,
 ) -> Result<(usize, Vec<ScratchpadTableColumnInfo>, bool), ScratchpadError> {
-    let mut count_stmt = conn
-        .prepare(
-            "SELECT COUNT(*)
-             FROM information_schema.columns
-             WHERE table_schema = ?1 AND table_name = ?2",
-        )
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to prepare table column count query for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
-    let column_count_raw = count_stmt
-        .query_row([table_schema, table_name], |row| row.get::<_, i64>(0))
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to query table column count for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
-    let column_count = usize::try_from(column_count_raw).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "invalid table column count for '{table_schema}.{table_name}': {err}"
-        ))
-    })?;
-
+    let params = [Param::Text(table_schema), Param::Text(table_name)];
+    let counts = conn.query(
+        "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = ?1 AND table_name = ?2",
+        &params,
+    ).map_err(engine_error)?;
+    let column_count = count_value(&counts)?;
     let preview_sql = format!(
-        "SELECT column_name, data_type, is_nullable
-         FROM information_schema.columns
-         WHERE table_schema = ?1 AND table_name = ?2
-         ORDER BY ordinal_position
-         LIMIT {max_columns}"
+        "SELECT column_name, data_type, is_nullable FROM information_schema.columns
+         WHERE table_schema = ?1 AND table_name = ?2 ORDER BY ordinal_position LIMIT {max_columns}"
     );
-    let mut columns_stmt = conn.prepare(&preview_sql).map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to prepare table column preview query for '{table_schema}.{table_name}': {err}"
-        ))
-    })?;
-    let mut rows = columns_stmt
-        .query([table_schema, table_name])
-        .map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to execute table column preview query for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
-
+    let rows = conn.query(&preview_sql, &params).map_err(engine_error)?;
     let mut columns = Vec::new();
-    while let Some(row) = rows.next().map_err(|err| {
-        ScratchpadError::ScratchpadEngine(format!(
-            "failed to read table column preview row for '{table_schema}.{table_name}': {err}"
-        ))
-    })? {
-        let column_name = row.get::<_, String>(0).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to decode table column name for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
-        let data_type = row.get::<_, String>(1).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to decode table column data type for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
-        let is_nullable = row.get::<_, String>(2).map_err(|err| {
-            ScratchpadError::ScratchpadEngine(format!(
-                "failed to decode table column nullability for '{table_schema}.{table_name}': {err}"
-            ))
-        })?;
+    for row in rows.rows {
         columns.push(ScratchpadTableColumnInfo {
-            name: column_name,
-            logical_type: duckdb_type_to_logical_type(&data_type).to_string(),
-            nullable: is_nullable.eq_ignore_ascii_case("YES"),
+            name: row_text(&row, 0)?.to_owned(),
+            logical_type: duckdb_type_to_logical_type(row_text(&row, 1)?).to_owned(),
+            nullable: row_text(&row, 2)?.eq_ignore_ascii_case("YES"),
         });
     }
 
@@ -2060,129 +1862,6 @@ fn duckdb_type_to_logical_type(data_type: &str) -> &'static str {
         "DATE" => "date",
         _ => "string",
     }
-}
-
-fn duckdb_arrow_type_to_logical_type(data_type: &DuckDataType) -> &'static str {
-    match data_type {
-        DuckDataType::Boolean => "boolean",
-        DuckDataType::Int8
-        | DuckDataType::Int16
-        | DuckDataType::Int32
-        | DuckDataType::Int64
-        | DuckDataType::UInt8
-        | DuckDataType::UInt16
-        | DuckDataType::UInt32
-        | DuckDataType::UInt64 => "integer",
-        DuckDataType::Float16
-        | DuckDataType::Float32
-        | DuckDataType::Float64
-        | DuckDataType::Decimal128(_, _)
-        | DuckDataType::Decimal256(_, _) => "number",
-        DuckDataType::Date32 | DuckDataType::Date64 => "date",
-        DuckDataType::Timestamp(_, _) => "datetime",
-        DuckDataType::Time32(_) | DuckDataType::Time64(_) => "time",
-        DuckDataType::Binary | DuckDataType::LargeBinary | DuckDataType::FixedSizeBinary(_) => {
-            "blob"
-        }
-        DuckDataType::List(_)
-        | DuckDataType::LargeList(_)
-        | DuckDataType::FixedSizeList(_, _)
-        | DuckDataType::Struct(_)
-        | DuckDataType::Map(_, _)
-        | DuckDataType::Union(_, _)
-        | DuckDataType::Dictionary(_, _) => "json",
-        _ => "string",
-    }
-}
-
-fn duck_value_to_json(value: DuckValue) -> Value {
-    match value {
-        DuckValue::Null => Value::Null,
-        DuckValue::Boolean(raw) => Value::Bool(raw),
-        DuckValue::TinyInt(raw) => json!(raw),
-        DuckValue::SmallInt(raw) => json!(raw),
-        DuckValue::Int(raw) => json!(raw),
-        DuckValue::BigInt(raw) => json!(raw),
-        DuckValue::HugeInt(raw) => Value::String(raw.to_string()),
-        DuckValue::UHugeInt(raw) => Value::String(raw.to_string()),
-        DuckValue::UTinyInt(raw) => json!(raw),
-        DuckValue::USmallInt(raw) => json!(raw),
-        DuckValue::UInt(raw) => json!(raw),
-        DuckValue::UBigInt(raw) => json!(raw),
-        DuckValue::Float(raw) => serde_json::Number::from_f64(raw as f64)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(raw.to_string())),
-        DuckValue::Double(raw) => serde_json::Number::from_f64(raw)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(raw.to_string())),
-        DuckValue::Decimal(raw) => Value::String(raw.to_string()),
-        DuckValue::Timestamp(_, raw) => json!(raw),
-        DuckValue::Text(raw) => Value::String(raw),
-        DuckValue::Blob(raw) => Value::String(format!("0x{}", bytes_to_hex(&raw))),
-        DuckValue::Date32(raw) => json!(raw),
-        DuckValue::Time64(_, raw) => json!(raw),
-        DuckValue::Interval {
-            months,
-            days,
-            nanos,
-        } => json!({
-            "months": months,
-            "days": days,
-            "nanos": nanos
-        }),
-        DuckValue::List(raw) | DuckValue::Array(raw) => {
-            Value::Array(raw.into_iter().map(duck_value_to_json).collect())
-        }
-        DuckValue::Struct(raw) => Value::Object(
-            raw.iter()
-                .map(|(key, value)| (key.clone(), duck_value_to_json(value.clone())))
-                .collect(),
-        ),
-        DuckValue::Map(raw) => Value::Array(
-            raw.iter()
-                .map(|(key, value)| {
-                    json!({
-                        "key": duck_value_to_json(key.clone()),
-                        "value": duck_value_to_json(value.clone()),
-                    })
-                })
-                .collect(),
-        ),
-        DuckValue::Union(raw) => duck_value_to_json(*raw),
-        DuckValue::Enum(raw) => Value::String(raw),
-        // DuckDB made `Value` non-exhaustive in a semver-compatible release.
-        // Permit the declared minimum version, where this arm is unreachable.
-        #[allow(unreachable_patterns)]
-        other => Value::String(format!("{other:?}")),
-    }
-}
-
-fn duck_value_to_usize(value: DuckValue) -> usize {
-    match value {
-        DuckValue::TinyInt(raw) => raw.max(0) as usize,
-        DuckValue::SmallInt(raw) => raw.max(0) as usize,
-        DuckValue::Int(raw) => raw.max(0) as usize,
-        DuckValue::BigInt(raw) => raw.max(0) as usize,
-        DuckValue::HugeInt(raw) => usize::try_from(raw).unwrap_or(usize::MAX),
-        DuckValue::UTinyInt(raw) => raw as usize,
-        DuckValue::USmallInt(raw) => raw as usize,
-        DuckValue::UInt(raw) => raw as usize,
-        DuckValue::UBigInt(raw) => usize::try_from(raw).unwrap_or(usize::MAX),
-        DuckValue::Float(raw) => raw.max(0.0) as usize,
-        DuckValue::Double(raw) => raw.max(0.0) as usize,
-        DuckValue::Text(raw) => raw.trim().parse::<usize>().unwrap_or(0),
-        _ => 0,
-    }
-}
-
-fn bytes_to_hex(raw: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(raw.len() * 2);
-    for byte in raw {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn canonical_duckdb_storage_type(data_type: &str) -> &'static str {
@@ -2207,35 +1886,57 @@ fn canonical_duckdb_storage_type(data_type: &str) -> &'static str {
     }
 }
 
-fn json_value_to_duck_value(value: Option<&Value>, logical_type: &str) -> DuckValue {
+enum IngestValue {
+    Null,
+    Boolean(bool),
+    BigInt(i64),
+    UBigInt(u64),
+    Double(f64),
+    Text(String),
+}
+
+impl IngestValue {
+    fn as_param(&self) -> Param<'_> {
+        match self {
+            Self::Null => Param::Null,
+            Self::Boolean(value) => Param::Bool(*value),
+            Self::BigInt(value) => Param::I64(*value),
+            Self::UBigInt(value) => Param::U64(*value),
+            Self::Double(value) => Param::F64(*value),
+            Self::Text(value) => Param::Text(value),
+        }
+    }
+}
+
+fn json_value_to_ingest_value(value: Option<&Value>, logical_type: &str) -> IngestValue {
     let Some(value) = value else {
-        return DuckValue::Null;
+        return IngestValue::Null;
     };
     match value {
-        Value::Null => DuckValue::Null,
-        Value::Bool(v) => DuckValue::Boolean(*v),
+        Value::Null => IngestValue::Null,
+        Value::Bool(v) => IngestValue::Boolean(*v),
         Value::Number(number) => {
             if logical_type == "integer" {
                 if let Some(v) = number.as_i64() {
-                    return DuckValue::BigInt(v);
+                    return IngestValue::BigInt(v);
                 }
                 if let Some(v) = number.as_u64() {
-                    return DuckValue::UBigInt(v);
+                    return IngestValue::UBigInt(v);
                 }
             }
             if let Some(v) = number.as_f64() {
-                DuckValue::Double(v)
+                IngestValue::Double(v)
             } else {
-                DuckValue::Text(number.to_string())
+                IngestValue::Text(number.to_string())
             }
         }
         Value::String(text) => {
             if logical_type == "integer" {
                 if let Ok(v) = text.parse::<i64>() {
-                    return DuckValue::BigInt(v);
+                    return IngestValue::BigInt(v);
                 }
                 if let Ok(v) = text.parse::<u64>() {
-                    return DuckValue::UBigInt(v);
+                    return IngestValue::UBigInt(v);
                 }
             }
             if matches!(
@@ -2243,12 +1944,12 @@ fn json_value_to_duck_value(value: Option<&Value>, logical_type: &str) -> DuckVa
                 "number" | "currency" | "distance" | "duration_minutes"
             ) {
                 if let Ok(v) = text.parse::<f64>() {
-                    return DuckValue::Double(v);
+                    return IngestValue::Double(v);
                 }
             }
-            DuckValue::Text(text.clone())
+            IngestValue::Text(text.clone())
         }
-        Value::Array(_) | Value::Object(_) => DuckValue::Text(value.to_string()),
+        Value::Array(_) | Value::Object(_) => IngestValue::Text(value.to_string()),
     }
 }
 
@@ -2395,10 +2096,9 @@ mod tests {
 
     #[test]
     fn uhugeint_projection_uses_exact_decimal_text() {
-        assert_eq!(
-            duck_value_to_json(DuckValue::UHugeInt(u128::MAX)),
-            Value::String(u128::MAX.to_string())
-        );
+        let conn = Connection::open_in_memory().expect("native connection");
+        let result = conn.query("SELECT 340282366920938463463374607431768211455::UHUGEINT", &[]).expect("native query");
+        assert_eq!(result.rows, vec![vec![Value::String(u128::MAX.to_string())]]);
     }
 
     #[test]

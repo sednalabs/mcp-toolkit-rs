@@ -5,6 +5,8 @@ on:
     paths:
       - 'experiments/duckdb-native-migration/**'
       - '.github/workflows/duckdb-native-migration.yml'
+      - 'crates/mcp-toolkit-scratchpad/**'
+      - 'Cargo.lock'
   workflow_dispatch:
 
 permissions:
@@ -68,3 +70,17 @@ jobs:
           assert engine(lock) == engine(seed) and len(engine(lock)) == 1
           PY
           cargo +1.100.0 test --locked -- --nocapture
+      - name: Qualify integrated scratchpad manager and resolved lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.0 metadata --format-version 1 --locked > "$RUNNER_TEMP/duckdb-integrated-metadata.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          names = {p["name"] for p in lock["package"]}
+          assert not {n for n in names if n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          print("Integrated workspace lock has no high-level DuckDB or Rust Arrow")
+          PY
+          cargo +1.100.0 test --locked -p mcp-toolkit-scratchpad --all-features -- --nocapture

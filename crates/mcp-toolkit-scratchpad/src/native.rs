@@ -1,6 +1,6 @@
 //! Candidate row-oriented DuckDB adapter, retaining the currently locked engine.
 //!
-//! This is an isolated migration candidate, not a new tool or production backend.
+//! This adapter is internal to the scratchpad engine, not a new MCP tool.
 //! SQL admission, tenant isolation, resource settings and deadlines remain the
 //! scratchpad manager's responsibility. Do not expose this module directly to callers.
 //! All engine handles are owned and destroyed here; foreign values are copied
