@@ -1,0 +1,656 @@
+//! Candidate row-oriented DuckDB adapter, retaining the currently locked engine.
+//!
+//! This is an isolated migration candidate, not a new tool or production backend.
+//! SQL admission, tenant isolation, resource settings and deadlines remain the
+//! scratchpad manager's responsibility. Do not expose this module directly to callers.
+//! All engine handles are owned and destroyed here; foreign values are copied
+//! into bounded owned Rust values before a chunk is released.
+
+use libduckdb_sys as ffi;
+use serde_json::{json, Map, Value};
+use std::{
+    cell::Cell,
+    ffi::{CStr, CString},
+    marker::PhantomData,
+    path::Path,
+    ptr,
+    sync::Arc,
+};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+struct Inner {
+    db: ffi::duckdb_database,
+    conn: ffi::duckdb_connection,
+}
+
+// SAFETY: The only query owner is Connection, whose methods require &mut self
+// and which is not Sync. Other Arc holders may only call duckdb_interrupt,
+// the native API intended for cross-thread cancellation. The Arc prevents
+// disconnect/close until all query and interrupt owners have gone away.
+unsafe impl Send for Inner {}
+unsafe impl Sync for Inner {}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // SAFETY: These handles are uniquely being destroyed by the last Arc.
+        unsafe {
+            if !self.conn.is_null() {
+                ffi::duckdb_disconnect(&mut self.conn);
+            }
+            if !self.db.is_null() {
+                ffi::duckdb_close(&mut self.db);
+            }
+        }
+    }
+}
+
+pub struct Connection {
+    inner: Arc<Inner>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+#[derive(Clone)]
+pub struct InterruptHandle(Arc<Inner>);
+
+impl InterruptHandle {
+    pub fn interrupt(&self) {
+        // SAFETY: Arc owns the live connection; this is the C API cancellation operation.
+        unsafe { ffi::duckdb_interrupt(self.0.conn) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Param<'a> {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Text(&'a str),
+    Blob(&'a [u8]),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Column {
+    pub name: String,
+    pub logical_type: &'static str,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Rows {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub rows: usize,
+    pub values: usize,
+    pub bytes: usize,
+}
+
+struct Budget {
+    values: usize,
+    bytes: usize,
+}
+
+impl Budget {
+    fn value(&mut self) -> Result<()> {
+        self.values = self.values.checked_sub(1).ok_or("value budget exceeded")?;
+        Ok(())
+    }
+
+    fn bytes(&mut self, size: usize) -> Result<()> {
+        self.bytes = self.bytes.checked_sub(size).ok_or("byte budget exceeded")?;
+        Ok(())
+    }
+}
+
+fn success(state: ffi::duckdb_state) -> Result<()> {
+    if state == ffi::DuckDBSuccess {
+        Ok(())
+    } else {
+        // Native error strings may contain SQL or data. Do not expose them here.
+        Err("DuckDB operation failed")
+    }
+}
+
+impl Connection {
+    pub fn open(path: Option<&Path>) -> Result<Self> {
+        let path = path
+            .map(|p| {
+                CString::new(p.to_str().ok_or("non-UTF8 database path")?)
+                    .map_err(|_| "NUL in database path")
+            })
+            .transpose()?;
+        let mut inner = Inner {
+            db: ptr::null_mut(),
+            conn: ptr::null_mut(),
+        };
+        // SAFETY: Valid optional C string; output handles start null and are
+        // owned by inner even on partial failure.
+        unsafe {
+            success(ffi::duckdb_open(
+                path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+                &mut inner.db,
+            ))?;
+            success(ffi::duckdb_connect(inner.db, &mut inner.conn))?;
+        }
+        Ok(Self {
+            inner: Arc::new(inner),
+            _not_sync: PhantomData,
+        })
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(Arc::clone(&self.inner))
+    }
+
+    pub fn execute_batch(&mut self, sql: &str) -> Result<()> {
+        let sql = CString::new(sql).map_err(|_| "NUL in SQL")?;
+        let mut result = NativeResult::new();
+        // SAFETY: Exclusive live connection and valid SQL and result out pointer.
+        unsafe { success(ffi::duckdb_query(self.inner.conn, sql.as_ptr(), &mut result.0)) }
+    }
+
+    pub fn prepare(&mut self, sql: &str) -> Result<Statement<'_>> {
+        let sql = CString::new(sql).map_err(|_| "NUL in SQL")?;
+        let mut stmt = Statement {
+            handle: ptr::null_mut(),
+            _connection: PhantomData,
+        };
+        // SAFETY: The prepared handle borrows the exclusive connection for its lifetime.
+        unsafe {
+            success(ffi::duckdb_prepare(
+                self.inner.conn,
+                sql.as_ptr(),
+                &mut stmt.handle,
+            ))?;
+        }
+        Ok(stmt)
+    }
+}
+
+pub struct Statement<'a> {
+    handle: ffi::duckdb_prepared_statement,
+    _connection: PhantomData<&'a mut Connection>,
+}
+
+impl Drop for Statement<'_> {
+    fn drop(&mut self) {
+        // SAFETY: This statement uniquely owns the prepared handle.
+        unsafe {
+            if !self.handle.is_null() {
+                ffi::duckdb_destroy_prepare(&mut self.handle);
+            }
+        }
+    }
+}
+
+impl Statement<'_> {
+    fn run(&mut self, params: &[Param<'_>]) -> Result<NativeResult> {
+        let mut result = NativeResult::new();
+        // SAFETY: Live, exclusively borrowed prepared statement; bind indices
+        // are checked against the native count. Length-bearing buffers live
+        // throughout each bind call, which copies their contents.
+        unsafe {
+            success(ffi::duckdb_clear_bindings(self.handle))?;
+            if ffi::duckdb_nparams(self.handle) != params.len() as ffi::idx_t {
+                return Err("parameter count mismatch");
+            }
+            for (i, param) in params.iter().enumerate() {
+                let n = (i + 1) as ffi::idx_t;
+                success(match *param {
+                    Param::Null => ffi::duckdb_bind_null(self.handle, n),
+                    Param::Bool(v) => ffi::duckdb_bind_boolean(self.handle, n, v),
+                    Param::I64(v) => ffi::duckdb_bind_int64(self.handle, n, v),
+                    Param::U64(v) => ffi::duckdb_bind_uint64(self.handle, n, v),
+                    Param::F64(v) => ffi::duckdb_bind_double(self.handle, n, v),
+                    Param::Text(v) => ffi::duckdb_bind_varchar_length(
+                        self.handle, n, v.as_ptr().cast(), v.len() as ffi::idx_t,
+                    ),
+                    Param::Blob(v) => ffi::duckdb_bind_blob(
+                        self.handle, n, v.as_ptr().cast(), v.len() as ffi::idx_t,
+                    ),
+                })?;
+            }
+            success(ffi::duckdb_execute_prepared(self.handle, &mut result.0))?;
+        }
+        Ok(result)
+    }
+
+    pub fn execute(&mut self, params: &[Param<'_>]) -> Result<()> {
+        self.run(params).map(|_| ())
+    }
+
+    pub fn query(&mut self, params: &[Param<'_>], limits: Limits) -> Result<Rows> {
+        self.run(params)?.rows(limits)
+    }
+}
+
+struct NativeResult(ffi::duckdb_result);
+
+impl NativeResult {
+    fn new() -> Self {
+        // SAFETY: DuckDB's result is a C out-parameter with nullable pointers
+        // and integer fields; an all-zero initial state is valid for destruction.
+        Self(unsafe { std::mem::zeroed() })
+    }
+
+    fn rows(&mut self, limits: Limits) -> Result<Rows> {
+        let mut budget = Budget { values: limits.values, bytes: limits.bytes };
+        let mut output = Rows { columns: Vec::new(), rows: Vec::new() };
+        // SAFETY: The result was successfully executed. Each chunk is owned
+        // until all borrowed vectors have been decoded; no pointer escapes.
+        unsafe {
+            let columns = ffi::duckdb_column_count(&mut self.0);
+            for i in 0..columns {
+                budget.value()?;
+                let name = ffi::duckdb_column_name(&mut self.0, i);
+                if name.is_null() {
+                    return Err("missing column name");
+                }
+                let name = CStr::from_ptr(name).to_str().map_err(|_| "invalid column name")?;
+                budget.bytes(name.len())?;
+                let ty = ffi::duckdb_column_type(&mut self.0, i);
+                output.columns.push(Column { name: name.to_owned(), logical_type: type_label(ty) });
+            }
+            loop {
+                let chunk = Chunk(ffi::duckdb_fetch_chunk(&mut self.0));
+                if chunk.0.is_null() {
+                    if !ffi::duckdb_result_error(&mut self.0).is_null() {
+                        return Err("DuckDB fetch failed");
+                    }
+                    break;
+                }
+                let size = ffi::duckdb_data_chunk_get_size(chunk.0);
+                if ffi::duckdb_data_chunk_get_column_count(chunk.0) != columns {
+                    return Err("inconsistent column count");
+                }
+                for row in 0..size {
+                    if output.rows.len() >= limits.rows {
+                        return Err("row budget exceeded");
+                    }
+                    budget.value()?;
+                    let mut values = Vec::new();
+                    for col in 0..columns {
+                        let vector = ffi::duckdb_data_chunk_get_vector(chunk.0, col);
+                        values.push(read_cell(vector, row, size, &mut budget, 0)?);
+                    }
+                    output.rows.push(values);
+                }
+            }
+        }
+        Ok(output)
+    }
+}
+
+impl Drop for NativeResult {
+    fn drop(&mut self) {
+        // SAFETY: The initialized out-parameter is owned exclusively here.
+        unsafe { ffi::duckdb_destroy_result(&mut self.0) }
+    }
+}
+
+struct Chunk(ffi::duckdb_data_chunk);
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: This wrapper owns the chunk returned by duckdb_fetch_chunk.
+        unsafe {
+            if !self.0.is_null() {
+                ffi::duckdb_destroy_data_chunk(&mut self.0);
+            }
+        }
+    }
+}
+
+struct LogicalType(ffi::duckdb_logical_type);
+impl Drop for LogicalType {
+    fn drop(&mut self) {
+        // SAFETY: Vector logical type descriptors are caller-owned.
+        unsafe {
+            if !self.0.is_null() {
+                ffi::duckdb_destroy_logical_type(&mut self.0);
+            }
+        }
+    }
+}
+
+struct NativeString(*mut std::ffi::c_char);
+impl Drop for NativeString {
+    fn drop(&mut self) {
+        // SAFETY: Only caller-owned strings allocated by DuckDB enter this wrapper.
+        unsafe { ffi::duckdb_free(self.0.cast()) }
+    }
+}
+impl NativeString {
+    fn copy(&self, budget: &mut Budget) -> Result<String> {
+        if self.0.is_null() {
+            return Err("missing native string");
+        }
+        // SAFETY: Owns a native NUL-terminated string until drop.
+        let value = unsafe { CStr::from_ptr(self.0) }.to_str().map_err(|_| "invalid native string")?;
+        budget.bytes(value.len())?;
+        Ok(value.to_owned())
+    }
+}
+
+use ffi::{
+    DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY,
+    DUCKDB_TYPE_DUCKDB_TYPE_BIGINT as BIGINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB,
+    DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN,
+    DUCKDB_TYPE_DUCKDB_TYPE_DATE as DATE,
+    DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL as DECIMAL,
+    DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE as DOUBLE,
+    DUCKDB_TYPE_DUCKDB_TYPE_ENUM as ENUM,
+    DUCKDB_TYPE_DUCKDB_TYPE_FLOAT as FLOAT,
+    DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT as HUGEINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_INTEGER as INTEGER,
+    DUCKDB_TYPE_DUCKDB_TYPE_INTERVAL as INTERVAL,
+    DUCKDB_TYPE_DUCKDB_TYPE_LIST as LIST,
+    DUCKDB_TYPE_DUCKDB_TYPE_MAP as MAP,
+    DUCKDB_TYPE_DUCKDB_TYPE_SMALLINT as SMALLINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_SQLNULL as SQLNULL,
+    DUCKDB_TYPE_DUCKDB_TYPE_STRUCT as STRUCT,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIME as TIME,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP as TIMESTAMP,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_MS as TIMESTAMP_MS,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_NS as TIMESTAMP_NS,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_S as TIMESTAMP_S,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ as TIMESTAMP_TZ,
+    DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT as UBIGINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT as UHUGEINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER as UINTEGER,
+    DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT as USMALLINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR as VARCHAR,
+};
+
+fn type_label(ty: ffi::duckdb_type) -> &'static str {
+    match ty {
+        BOOLEAN => "boolean",
+        TINYINT | SMALLINT | INTEGER | BIGINT | UTINYINT | USMALLINT | UINTEGER | UBIGINT => "integer",
+        FLOAT | DOUBLE | DECIMAL | HUGEINT | UHUGEINT => "number",
+        DATE => "date",
+        TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
+        TIME | TIME_NS => "time",
+        BLOB => "binary",
+        LIST | ARRAY | STRUCT | MAP | ENUM => "json",
+        _ => "string",
+    }
+}
+
+fn huge(v: ffi::duckdb_hugeint) -> i128 {
+    (i128::from(v.upper) << 64) | i128::from(v.lower)
+}
+
+fn uhuge(v: ffi::duckdb_uhugeint) -> u128 {
+    (u128::from(v.upper) << 64) | u128::from(v.lower)
+}
+
+fn decimal(raw: i128, scale: u8) -> String {
+    let mut digits = raw.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    if scale != 0 {
+        if digits.len() <= scale {
+            digits = format!("{:0>width$}", digits, width = scale + 1);
+        }
+        digits.insert(digits.len() - scale, '.');
+    }
+    if raw.is_negative() {
+        digits.insert(0, '-');
+    }
+    digits
+}
+
+fn float(v: f64) -> Value {
+    serde_json::Number::from_f64(v).map(Value::Number).unwrap_or_else(|| Value::String(v.to_string()))
+}
+
+// SAFETY contract: v is a live native flat vector of the requested physical
+// type T, row < its logical length; the caller holds its owning chunk.
+unsafe fn scalar<T: Copy>(v: ffi::duckdb_vector, row: ffi::idx_t) -> Result<T> {
+    let data = unsafe { ffi::duckdb_vector_get_data(v) }.cast::<T>();
+    let row = usize::try_from(row).map_err(|_| "row index overflow")?;
+    if data.is_null() || row > (isize::MAX as usize) / std::mem::size_of::<T>() {
+        return Err("invalid native vector data");
+    }
+    // SAFETY: The caller supplies the physical type and in-bounds index.
+    Ok(unsafe { ptr::read(data.add(row)) })
+}
+
+// SAFETY contract: vector belongs to the currently held result chunk;
+// len is the exact chunk or nested child length. Every recursive child
+// access is checked against the native list bounds or fixed array extent.
+unsafe fn read_cell(
+    v: ffi::duckdb_vector,
+    row: ffi::idx_t,
+    len: ffi::idx_t,
+    budget: &mut Budget,
+    depth: u8,
+) -> Result<Value> {
+    budget.value()?;
+    if v.is_null() || row >= len || depth > 32 {
+        return Err("invalid vector bounds or nesting");
+    }
+    // SAFETY: Live vector; validity mask may be null for all-valid columns.
+    unsafe {
+        let mask = ffi::duckdb_vector_get_validity(v);
+        if !mask.is_null() && !ffi::duckdb_validity_row_is_valid(mask, row) {
+            return Ok(Value::Null);
+        }
+        let ty = LogicalType(ffi::duckdb_vector_get_column_type(v));
+        if ty.0.is_null() {
+            return Err("missing vector type");
+        }
+        let kind = ffi::duckdb_get_type_id(ty.0);
+        Ok(match kind {
+            SQLNULL => Value::Null,
+            BOOLEAN => json!(scalar::<bool>(v, row)?),
+            TINYINT => json!(scalar::<i8>(v, row)?),
+            SMALLINT => json!(scalar::<i16>(v, row)?),
+            INTEGER => json!(scalar::<i32>(v, row)?),
+            BIGINT => json!(scalar::<i64>(v, row)?),
+            UTINYINT => json!(scalar::<u8>(v, row)?),
+            USMALLINT => json!(scalar::<u16>(v, row)?),
+            UINTEGER => json!(scalar::<u32>(v, row)?),
+            UBIGINT => json!(scalar::<u64>(v, row)?),
+            HUGEINT => json!(huge(scalar::<ffi::duckdb_hugeint>(v, row)?).to_string()),
+            UHUGEINT => json!(uhuge(scalar::<ffi::duckdb_uhugeint>(v, row)?).to_string()),
+            FLOAT => float(f64::from(scalar::<f32>(v, row)?)),
+            DOUBLE => float(scalar::<f64>(v, row)?),
+            DECIMAL => {
+                let raw = match ffi::duckdb_decimal_internal_type(ty.0) {
+                    SMALLINT => i128::from(scalar::<i16>(v, row)?),
+                    INTEGER => i128::from(scalar::<i32>(v, row)?),
+                    BIGINT => i128::from(scalar::<i64>(v, row)?),
+                    HUGEINT => huge(scalar::<ffi::duckdb_hugeint>(v, row)?),
+                    _ => return Err("unknown decimal storage"),
+                };
+                json!(decimal(raw, ffi::duckdb_decimal_scale(ty.0)))
+            }
+            DATE => json!(scalar::<ffi::duckdb_date>(v, row)?.days),
+            TIME => json!(scalar::<ffi::duckdb_time>(v, row)?.micros),
+            TIME_NS => json!(scalar::<ffi::duckdb_time_ns>(v, row)?.nanos),
+            TIMESTAMP | TIMESTAMP_TZ => json!(scalar::<ffi::duckdb_timestamp>(v, row)?.micros),
+            TIMESTAMP_S => json!(scalar::<ffi::duckdb_timestamp_s>(v, row)?.seconds),
+            TIMESTAMP_MS => json!(scalar::<ffi::duckdb_timestamp_ms>(v, row)?.millis),
+            TIMESTAMP_NS => json!(scalar::<ffi::duckdb_timestamp_ns>(v, row)?.nanos),
+            INTERVAL => {
+                let raw = scalar::<ffi::duckdb_interval>(v, row)?;
+                json!({"months":raw.months,"days":raw.days,
+                    "nanos":raw.micros.checked_mul(1000).ok_or("interval overflow")?})
+            }
+            VARCHAR | BLOB => {
+                let mut raw = scalar::<ffi::duckdb_string_t>(v, row)?;
+                let n = ffi::duckdb_string_t_length(raw) as usize;
+                let p = ffi::duckdb_string_t_data(&mut raw);
+                let cost = if kind == BLOB {
+                    n.checked_mul(2).and_then(|n| n.checked_add(2)).ok_or("blob overflow")?
+                } else { n };
+                budget.bytes(cost)?;
+                let bytes = if n == 0 {
+                    &[][..]
+                } else {
+                    if p.is_null() || n > isize::MAX as usize {
+                        return Err("invalid string pointer");
+                    }
+                    std::slice::from_raw_parts(p.cast::<u8>(), n)
+                };
+                if kind == BLOB {
+                    const HEX: &[u8] = b"0123456789abcdef";
+                    let mut out = String::with_capacity(cost);
+                    out.push_str("0x");
+                    for b in bytes {
+                        out.push(char::from(HEX[(b >> 4) as usize]));
+                        out.push(char::from(HEX[(b & 15) as usize]));
+                    }
+                    json!(out)
+                } else {
+                    json!(std::str::from_utf8(bytes).map_err(|_| "invalid text encoding")?)
+                }
+            }
+            LIST | MAP | ARRAY => {
+                let (child, start, count, child_len) = if kind == ARRAY {
+                    let width = ffi::duckdb_array_type_array_size(ty.0);
+                    (
+                        ffi::duckdb_array_vector_get_child(v),
+                        row.checked_mul(width).ok_or("array offset overflow")?,
+                        width,
+                        len.checked_mul(width).ok_or("array length overflow")?,
+                    )
+                } else {
+                    let entry = scalar::<ffi::duckdb_list_entry>(v, row)?;
+                    (ffi::duckdb_list_vector_get_child(v), entry.offset, entry.length,
+                        ffi::duckdb_list_vector_get_size(v))
+                };
+                let end = start.checked_add(count).ok_or("list length overflow")?;
+                if end > child_len || count > budget.values as ffi::idx_t {
+                    return Err("list bounds or budget exceeded");
+                }
+                let mut values = Vec::new();
+                for i in start..end {
+                    values.push(read_cell(child, i, child_len, budget, depth + 1)?);
+                }
+                Value::Array(values)
+            }
+            STRUCT => {
+                let mut object = Map::new();
+                for i in 0..ffi::duckdb_struct_type_child_count(ty.0) {
+                    let name = NativeString(ffi::duckdb_struct_type_child_name(ty.0, i)).copy(budget)?;
+                    let child = ffi::duckdb_struct_vector_get_child(v, i);
+                    let value = read_cell(child, row, len, budget, depth + 1)?;
+                    if object.insert(name, value).is_some() {
+                        return Err("duplicate struct field");
+                    }
+                }
+                Value::Object(object)
+            }
+            ENUM => {
+                let index = match ffi::duckdb_enum_internal_type(ty.0) {
+                    UTINYINT => u64::from(scalar::<u8>(v, row)?),
+                    USMALLINT => u64::from(scalar::<u16>(v, row)?),
+                    UINTEGER => u64::from(scalar::<u32>(v, row)?),
+                    _ => return Err("unknown enum storage"),
+                };
+                if index >= ffi::duckdb_enum_dictionary_size(ty.0) as u64 {
+                    return Err("invalid enum index");
+                }
+                json!(NativeString(ffi::duckdb_enum_dictionary_value(ty.0, index as ffi::idx_t)).copy(budget)?)
+            }
+            // Fail closed until union, UUID, TIME_TZ, BIT, BIGNUM and other
+            // special representations have differential fixtures.
+            _ => return Err("unsupported native logical type"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: Limits = Limits { rows: 5000, values: 20000, bytes: 100000 };
+
+    fn query(conn: &mut Connection, sql: &str) -> Rows {
+        conn.prepare(sql).expect("prepare").query(&[], LIMITS).expect("query")
+    }
+
+    #[test]
+    fn bound_values_transaction_and_reopen() {
+        let root = tempfile::tempdir().expect("temporary database root");
+        let path = root.path().join("scratch.duckdb");
+        let mut conn = Connection::open(Some(&path)).expect("open");
+        conn.execute_batch("CREATE TABLE t (id UBIGINT, s VARCHAR, b BLOB, d DOUBLE, n BIGINT); BEGIN TRANSACTION;").expect("setup");
+        {
+            let mut insert = conn.prepare("INSERT INTO t VALUES (?, ?, ?, ?, ?)").expect("prepare insert");
+            insert.execute(&[
+                Param::U64(u64::MAX), Param::Text("a'\\; DROP TABLE t; --\0é"),
+                Param::Blob(&[0, 255, 16]), Param::F64(1.25), Param::Null,
+            ]).expect("bound insert");
+            assert!(insert.execute(&[Param::I64(1)]).is_err());
+        }
+        conn.execute_batch("COMMIT; BEGIN TRANSACTION; INSERT INTO t VALUES (1, 'rollback', NULL, 0, 0); ROLLBACK;").expect("transaction");
+        drop(conn);
+        let mut conn = Connection::open(Some(&path)).expect("reopen");
+        let rows = query(&mut conn, "SELECT * FROM t");
+        assert_eq!(rows.rows, vec![vec![json!(u64::MAX), json!("a'\\; DROP TABLE t; --\0é"), json!("0x00ff10"), json!(1.25), Value::Null]]);
+        drop(conn);
+        root.close().expect("database resources released");
+    }
+
+    #[test]
+    fn nested_temporal_exact_numbers_and_multichunk() {
+        let mut conn = Connection::open(None).expect("open");
+        let rows = query(&mut conn, "SELECT 170141183460469231731687303715884105727::HUGEINT AS h, 340282366920938463463374607431768211455::UHUGEINT AS u, '-123456789012345678901234567890.1234'::DECIMAL(34,4) AS d, DATE '1970-01-02' AS day, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, TIME '00:00:00.000001' AS tm, INTERVAL '1 month 2 days 3 microseconds' AS duration, {'a': [1, NULL, 3], 'b': 'hello'} AS nested, [1, NULL]::INTEGER[2] AS arr, MAP {'x': 5, 'y': NULL} AS map");
+        assert_eq!(rows.rows[0], vec![
+            json!(i128::MAX.to_string()), json!(u128::MAX.to_string()), json!("-123456789012345678901234567890.1234"),
+            json!(1), json!(1), json!(1), json!({"months":1,"days":2,"nanos":3000}),
+            json!({"a":[1,null,3],"b":"hello"}), json!([1,null]),
+            json!([{"key":"x","value":5},{"key":"y","value":null}]),
+        ]);
+        let rows = query(&mut conn, "SELECT i FROM range(4097) t(i) ORDER BY i");
+        assert_eq!(rows.rows.len(), 4097);
+        assert_eq!(rows.rows[4096], vec![json!(4096)]);
+        assert_eq!(query(&mut conn, "SELECT 1 AS x WHERE false").columns[0].name, "x");
+    }
+
+    #[test]
+    fn bounds_and_recovery() {
+        let mut conn = Connection::open(None).expect("open");
+        assert!(conn.prepare("SELECT i FROM range(2) t(i)").expect("prepare")
+            .query(&[], Limits { rows: 1, ..LIMITS }).is_err());
+        assert!(conn.prepare("SELECT repeat('a', 100)").expect("prepare")
+            .query(&[], Limits { bytes: 10, ..LIMITS }).is_err());
+        assert!(conn.prepare("SELECT [1,2,3,4]").expect("prepare")
+            .query(&[], Limits { values: 3, ..LIMITS }).is_err());
+        assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+
+    #[test]
+    fn interrupt_keeps_connection_reusable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        let mut conn = Connection::open(None).expect("open");
+        let handle = conn.interrupt_handle();
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                while !finished.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    handle.interrupt();
+                }
+            });
+            let result = conn.prepare("SELECT sum(sin(i::DOUBLE)) FROM range(1000000000) t(i)")
+                .and_then(|mut statement| statement.query(&[], LIMITS));
+            finished.store(true, Ordering::Release);
+            assert!(result.is_err());
+        });
+        drop(handle);
+        assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+}
