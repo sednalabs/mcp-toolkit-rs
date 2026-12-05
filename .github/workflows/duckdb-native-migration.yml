@@ -1,0 +1,49 @@
+name: DuckDB native migration qualification
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/duckdb-native-migration/**'
+      - '.github/workflows/duckdb-native-migration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve isolated candidate from current workspace lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          cp Cargo.lock experiments/duckdb-native-migration/Cargo.lock
+          cd experiments/duckdb-native-migration
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-metadata.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          names = {p["name"] for p in lock["package"]}
+          bad = {n for n in names if n == "chrono" or n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          assert not bad, sorted(bad)
+          native = [p for p in lock["package"] if p["name"] == "libduckdb-sys"]
+          assert len(native) == 1 and native[0]["version"] == "1.10506.1"
+          assert native[0]["checksum"] == "113d1c26c9f518405a17b5729bb6ab6abf029fdc46626406922cf9a8dc9b4609"
+          print("Isolated locked graph contains no Chrono or Rust Arrow")
+          PY
+          cargo +1.100.0 tree --locked --edges normal,build,dev
+          git diff --exit-code -- ../../Cargo.lock
+      - name: Compile and exercise native candidate
+        working-directory: experiments/duckdb-native-migration
+        run: cargo +1.100.0 test --locked --all-targets -- --nocapture
+      - name: Check formatting
+        if: always()
+        working-directory: experiments/duckdb-native-migration
+        run: cargo +1.100.0 fmt --all --check
