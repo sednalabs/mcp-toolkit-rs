@@ -483,7 +483,8 @@ use ffi::{
     DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS, DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
     DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT as UBIGINT, DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT as UHUGEINT,
     DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER as UINTEGER, DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT as USMALLINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT, DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR as VARCHAR,
+    DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION, DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_VARCHAR as VARCHAR,
 };
 
 fn type_label(ty: ffi::duckdb_type) -> &'static str {
@@ -497,7 +498,7 @@ fn type_label(ty: ffi::duckdb_type) -> &'static str {
         TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
         TIME | TIME_NS => "time",
         BLOB => "blob",
-        LIST | ARRAY | STRUCT | MAP | ENUM => "json",
+        LIST | ARRAY | STRUCT | MAP | ENUM | UNION => "json",
         _ => "string",
     }
 }
@@ -698,7 +699,26 @@ unsafe fn read_cell(
                         .copy(budget)?
                 )
             }
-            // Fail closed until union, UUID, TIME_TZ, BIT, BIGNUM and other
+            UNION => {
+                // DuckDB 1.5.6 UnionVector::GetTags/GetMember and
+                // LogicalType::UNION: a struct with a UTINYINT tag at
+                // child zero, followed by one vector per member. The
+                // public C struct child accessor uses these same entries.
+                // Decode only the selected member, as the legacy binding
+                // projects Union(Value) without its discriminant.
+                let tags = ffi::duckdb_struct_vector_get_child(v, 0);
+                let tag = read_cell(tags, row, len, budget, depth + 1)?;
+                if tag.is_null() {
+                    return Ok(Value::Null);
+                }
+                let tag = tag.as_u64().ok_or("invalid union tag")?;
+                if tag >= ffi::duckdb_union_type_member_count(ty.0) {
+                    return Err("union tag out of bounds");
+                }
+                let member = ffi::duckdb_struct_vector_get_child(v, tag + 1);
+                read_cell(member, row, len, budget, depth + 1)?
+            }
+            // Fail closed until UUID, TIME_TZ, BIT, BIGNUM and other
             // special representations have differential fixtures.
             _ => return Err("unsupported native logical type"),
         })
@@ -720,6 +740,20 @@ mod tests {
             .expect("prepare")
             .query(&[], LIMITS)
             .expect("query")
+    }
+
+    #[test]
+    fn union_tags_select_only_the_active_member() {
+        let mut conn = Connection::open(None).expect("open");
+        let result = query(
+            &mut conn,
+            "SELECT CASE WHEN i=0 THEN union_value(n := 42)::UNION(n INTEGER, s VARCHAR) WHEN i=1 THEN union_value(s := 'text')::UNION(n INTEGER, s VARCHAR) ELSE NULL::UNION(n INTEGER, s VARCHAR) END AS u FROM range(3) t(i) ORDER BY i",
+        );
+        assert_eq!(result.columns[0].logical_type, "json");
+        assert_eq!(
+            result.rows,
+            vec![vec![json!(42)], vec![json!("text")], vec![Value::Null]]
+        );
     }
 
     #[test]
