@@ -1602,30 +1602,37 @@ fn engine_error(err: &'static str) -> ScratchpadError {
 }
 
 fn row_text(row: &[Value], index: usize) -> Result<&str, ScratchpadError> {
-    row.get(index).and_then(Value::as_str).ok_or_else(|| {
-        ScratchpadError::ScratchpadEngine("invalid scratchpad metadata cell".into())
-    })
+    row.get(index)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ScratchpadError::ScratchpadEngine("invalid scratchpad metadata cell".into()))
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, ScratchpadError> {
-    let rows = conn.query(
-        "SELECT 1 FROM information_schema.tables
+    let rows = conn
+        .query(
+            "SELECT 1 FROM information_schema.tables
          WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
            AND table_name = ?1 LIMIT 1",
-        &[Param::Text(table_name)],
-    ).map_err(engine_error)?;
+            &[Param::Text(table_name)],
+        )
+        .map_err(engine_error)?;
     Ok(!rows.rows.is_empty())
 }
 
 fn table_row_count(conn: &Connection, table_name: &str) -> Result<usize, ScratchpadError> {
-    query_row_count(conn, &format!("SELECT COUNT(*) FROM {}", quote_ident(table_name)))
+    query_row_count(
+        conn,
+        &format!("SELECT COUNT(*) FROM {}", quote_ident(table_name)),
+    )
 }
 
 fn count_value(rows: &super::native::Rows) -> Result<usize, ScratchpadError> {
-    rows.rows.first().and_then(|row| row.first()).and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
-            ScratchpadError::ScratchpadEngine("invalid scratchpad row count".into())
-        })
+    rows.rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| ScratchpadError::ScratchpadEngine("invalid scratchpad row count".into()))
 }
 
 fn query_row_count(conn: &Connection, sql: &str) -> Result<usize, ScratchpadError> {
@@ -1641,16 +1648,27 @@ fn execute_duckdb_query_rows(
 ) -> Result<ScratchpadQueryRows, ScratchpadError> {
     let result = conn.query(sql, &[]).map_err(engine_error)?;
     let column_names = dedupe_column_names(result.columns.iter().map(|c| c.name.clone()).collect());
-    let columns = result.columns.iter().zip(&column_names).map(|(column, name)| {
-        ScratchpadTableColumnInfo {
+    let columns = result
+        .columns
+        .iter()
+        .zip(&column_names)
+        .map(|(column, name)| ScratchpadTableColumnInfo {
             name: name.clone(),
             logical_type: column.logical_type.to_owned(),
             nullable: true,
-        }
-    }).collect();
-    let rows = result.rows.into_iter().map(|row| {
-        column_names.iter().cloned().zip(row).collect::<Map<String, Value>>()
-    }).collect();
+        })
+        .collect();
+    let rows = result
+        .rows
+        .into_iter()
+        .map(|row| {
+            column_names
+                .iter()
+                .cloned()
+                .zip(row)
+                .collect::<Map<String, Value>>()
+        })
+        .collect();
     Ok((columns, rows))
 }
 
@@ -2097,8 +2115,16 @@ mod tests {
     #[test]
     fn uhugeint_projection_uses_exact_decimal_text() {
         let conn = Connection::open_in_memory().expect("native connection");
-        let result = conn.query("SELECT 340282366920938463463374607431768211455::UHUGEINT", &[]).expect("native query");
-        assert_eq!(result.rows, vec![vec![Value::String(u128::MAX.to_string())]]);
+        let result = conn
+            .query(
+                "SELECT 340282366920938463463374607431768211455::UHUGEINT",
+                &[],
+            )
+            .expect("native query");
+        assert_eq!(
+            result.rows,
+            vec![vec![Value::String(u128::MAX.to_string())]]
+        );
     }
 
     #[test]

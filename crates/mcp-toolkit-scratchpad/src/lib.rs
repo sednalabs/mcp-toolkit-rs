@@ -17,8 +17,8 @@
 //! * Sessions, tables, rows, SQL size, memory, and query runtime are bounded.
 
 mod backend;
-mod native;
 pub mod error;
+mod native;
 pub mod scratchpad;
 pub mod sql_safety;
 #[cfg(feature = "tokio")]

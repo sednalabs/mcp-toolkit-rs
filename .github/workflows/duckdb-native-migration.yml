@@ -70,11 +70,23 @@ jobs:
           assert engine(lock) == engine(seed) and len(engine(lock)) == 1
           PY
           cargo +1.100.0 test --locked -- --nocapture
-      - name: Qualify integrated scratchpad manager and resolved lock
+
+  integrated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve and record exact candidate lock delta
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.100.0 metadata --format-version 1 --locked > "$RUNNER_TEMP/duckdb-integrated-metadata.json"
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          # Draft-only diagnostic: retain the seed, resolve without updating
+          # unrelated packages, and show the exact required lockfile changes.
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-integrated-metadata.json"
+          git diff -- Cargo.lock
           python3 - <<'PY'
           import tomllib
           from pathlib import Path
@@ -83,4 +95,8 @@ jobs:
           assert not {n for n in names if n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
           print("Integrated workspace lock has no high-level DuckDB or Rust Arrow")
           PY
-          cargo +1.100.0 test --locked -p mcp-toolkit-scratchpad --all-features -- --nocapture
+      - name: Exercise integrated scratchpad with resolved lock
+        run: cargo +1.100.0 test --locked -p mcp-toolkit-scratchpad --all-features -- --nocapture
+      - name: Require committed lock to match Cargo resolution
+        if: always()
+        run: git diff --exit-code -- Cargo.lock

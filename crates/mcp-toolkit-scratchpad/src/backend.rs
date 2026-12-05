@@ -24,18 +24,27 @@ impl ScratchpadConnection {
     }
 
     pub(crate) fn open_session(path: &Path, max_memory_mb: usize) -> Result<Self, &'static str> {
-        Self::from_connection(Connection::open_session(path, max_memory_mb)?, max_memory_mb)
+        Self::from_connection(
+            Connection::open_session(path, max_memory_mb)?,
+            max_memory_mb,
+        )
     }
 
     fn from_connection(native: Connection, max_memory_mb: usize) -> Result<Self, &'static str> {
-        let bytes = max_memory_mb.checked_mul(1_000_000).ok_or("memory budget overflow")?;
+        let bytes = max_memory_mb
+            .checked_mul(1_000_000)
+            .ok_or("memory budget overflow")?;
         let values = bytes / std::mem::size_of::<serde_json::Value>();
         if values == 0 {
             return Err("memory budget too small");
         }
         Ok(Self {
             native: RefCell::new(native),
-            limits: Limits { rows: values, values, bytes },
+            limits: Limits {
+                rows: values,
+                values,
+                bytes,
+            },
         })
     }
 
@@ -50,7 +59,10 @@ impl ScratchpadConnection {
     /// # Security
     /// This is a trusted engine API, not an MCP tool; callers must retain SQL admission policy.
     pub fn execute_batch(&self, sql: &str) -> Result<(), &'static str> {
-        self.native.try_borrow_mut().map_err(|_| "connection busy")?.execute_batch(sql)
+        self.native
+            .try_borrow_mut()
+            .map_err(|_| "connection busy")?
+            .execute_batch(sql)
     }
 
     /// Projects owned rows using the configured session memory budget.
@@ -67,7 +79,10 @@ impl ScratchpadConnection {
         sql: &str,
         execute: impl FnOnce(&mut Statement<'_>) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
-        let mut native = self.native.try_borrow_mut().map_err(|_| "connection busy")?;
+        let mut native = self
+            .native
+            .try_borrow_mut()
+            .map_err(|_| "connection busy")?;
         let mut stmt = native.prepare(sql)?;
         execute(&mut stmt)
     }
