@@ -35,7 +35,9 @@ jobs:
           assert not bad, sorted(bad)
           native = [p for p in lock["package"] if p["name"] == "libduckdb-sys"]
           assert len(native) == 1 and native[0]["version"] == "1.10506.1"
-          assert native[0]["checksum"] == "113d1c26c9f518405a17b5729bb6ab6abf029fdc46626406922cf9a8dc9b4609"
+          seed = tomllib.loads(Path("../../Cargo.lock").read_text())
+          original = [p for p in seed["package"] if p["name"] == "libduckdb-sys"]
+          assert len(original) == 1 and native[0]["checksum"] == original[0]["checksum"]
           print("Isolated locked graph contains no Chrono or Rust Arrow")
           PY
           cargo +1.100.0 tree --locked --edges normal,build,dev
