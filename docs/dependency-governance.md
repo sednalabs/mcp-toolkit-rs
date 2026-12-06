@@ -109,41 +109,9 @@ Exception requirements:
 2. Bounded duration (target <= 30 days).
 3. Follow-up issue/work item created before merge.
 
-### Temporary Chrono maintenance exception
+### Retired Chrono maintenance exception
 
-The current exception covers only the informational unmaintained notice
-[RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html), issued
-2026-11-17, for the existing transitive dependency `chrono` 0.4.45. The advisory
-has no patched version. Upstream recommends migration to `jiff` or `time` in its
-[maintenance announcement](https://github.com/chronotope/chrono/issues/1768).
-RMCP, oauth2, Arrow and schemars currently use Chrono APIs, so replacing it
-requires coordinated dependency/API changes. Introducing an unreviewed fork
-would add source and maintenance risk without completing that migration.
-
-- Owner: SednaLabs maintainers.
-- Recorded: 2026-11-18 under this repository's delivery-exception policy.
-- Expiry: **2026-12-18 at 00:00 UTC**; the governance gate fails from that instant.
-- Follow-up: **Ops w19008**, parent w19007, due 2026-12-18. Track maintained
-  upstream replacements and remove the exception.
-- Scope: the exact advisory and locked package version in
-  `.cargo/advisory-exceptions.toml`; `.cargo/audit.toml`, `deny.toml` and the
-  repository-only `osv-scanner.toml` must match. The pinned OSV's `ignoreUntil` uses the
-  same date, and the UTC gate enforces expiry at the start of that day.
-
-OSV scans the tracked root `Cargo.lock`; its observed Chrono notice is covered
-by the same exception. The policy checker rejects package-wide OSV suppression,
-additional ignored IDs and mismatched expiry. The
-[OSV configuration format](https://google.github.io/osv-scanner/configuration/)
-applies this file to the root lockfile only.
-
-`cargo audit --deny warnings`, cargo-deny vulnerability checks, and the other
-dependency gates remain enabled. The independent Actix HTTP vulnerabilities are
-addressed by upgrading `actix-http` to the
-[patched 3.21.3 release](https://rustsec.org/advisories/RUSTSEC-2026-0553.html).
-New vulnerabilities in Chrono still
-fail the audit under their own advisory IDs. Any change to the locked Chrono
-version requires reassessment; removing Chrono requires removing its exception.
-Generated repositories receive no advisory exception from the templates.
+The previous exact-version exception for [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) was bounded through 2026-12-18 UTC (Ops w19008). When the locked graph no longer contains Chrono, the matching audit, deny and OSV ignores and exception record must all be removed together. The expiry and scope validator remains in place for future reviewed exceptions; generated repositories inherit none. A Chrono-free lock is not sufficient evidence to admit an unreviewed dependency source, waive another advisory or publish a candidate. Require the normal source, maintenance, license, review and full hosted gates on the exact head.
 
 ## Auth/token mechanics
 
