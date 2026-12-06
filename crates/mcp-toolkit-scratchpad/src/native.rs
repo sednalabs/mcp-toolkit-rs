@@ -896,12 +896,24 @@ mod tests {
         assert!(conn
             .prepare(sql)
             .expect("prepare")
-            .query(&[], Limits { bytes: 100, ..LIMITS })
+            .query(
+                &[],
+                Limits {
+                    bytes: 100,
+                    ..LIMITS
+                }
+            )
             .is_err());
         assert!(conn
             .prepare("SELECT [1, 2, 3, 4] FROM range(64)")
             .expect("prepare")
-            .query(&[], Limits { values: 150, ..LIMITS })
+            .query(
+                &[],
+                Limits {
+                    values: 150,
+                    ..LIMITS
+                }
+            )
             .is_err());
         let rows = query(&mut conn, "SELECT [1, NULL, 3], NULL::INTEGER[]");
         assert_eq!(rows.rows, vec![vec![json!([1, null, 3]), Value::Null]]);
