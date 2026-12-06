@@ -1,0 +1,73 @@
+name: Residual Chrono candidate qualification (diagnostic only)
+
+on:
+  push:
+    branches: [w19008-residual-chrono-qualification]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [sdk-only, sdk-and-oauth2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Apply immutable candidate pins in disposable checkout
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          text = p.read_text()
+          original = "31e83f4f752001d2afc386254a4d17b5eab5f419"
+          assert text.count(original) == 2
+          text = text.replace(original, "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7")
+          if os.environ["CANDIDATE"] == "sdk-and-oauth2":
+              text += '\noauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }\n'
+          p.write_text(text)
+          PY
+          cargo +1.100.0 update -p rmcp -p rmcp-macros
+          if [ "$CANDIDATE" = sdk-and-oauth2 ]; then
+            cargo +1.100.0 update -p oauth2 --precise 5.1.0
+          fi
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/chrono-metadata.json"
+          git diff -- Cargo.toml Cargo.lock
+      - name: Verify locked provenance and report residual dependency edges
+        env:
+          CANDIDATE: ${{ matrix.candidate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          for name in ("rmcp", "rmcp-macros"):
+              matches = [p for p in packages if p["name"] == name]
+              assert len(matches) == 1 and matches[0]["source"].endswith("#2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), matches
+          edges = [(p["name"], p["version"], d) for p in packages for d in p.get("dependencies", []) if d == "chrono" or d.startswith("chrono ")]
+          print("Locked incoming Chrono edges:", edges)
+          assert not any(n in ("rmcp", "schemars") for n, _, _ in edges), edges
+          if os.environ["CANDIDATE"] == "sdk-and-oauth2":
+              matches = [p for p in packages if p["name"] == "oauth2"]
+              assert len(matches) == 1 and matches[0]["source"].endswith("#e58e7c2d2b889b45e51f844247c3281e7a2f8f86"), matches
+              assert not any(p["name"] == "chrono" for p in packages), edges
+          PY
+      - name: Exercise affected toolkit contracts without live credentials
+        run: cargo +1.100.0 test --locked -p mcp-toolkit-core -p mcp-toolkit-auth -p mcp-toolkit-http -p mcp-toolkit-server --all-features
+      - name: Check complete workspace
+        run: cargo +1.100.0 check --locked --workspace --all-features
