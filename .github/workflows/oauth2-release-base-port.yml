@@ -2,12 +2,18 @@ name: OAuth2 released-base range-preserving alternative qualification
 on:
   push:
     branches: [diagnostics/w19008-oauth2-release-base-port]
-permissions: {}
+permissions:
+  contents: read
 jobs:
   release-base:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
+      - name: Check out exact integrated candidate (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 996b7c9007caa20dc64888678313d7cb38fd5a46
+          persist-credentials: false
       - name: Apply exact captured three-file patch to checksum-verified release, test and compare
         shell: bash
         run: |
@@ -413,4 +419,50 @@ jobs:
           diff -u <(grep '^ordinary ' baseline.out) <(grep '^ordinary ' narrow.out)
           echo "Full boundary differential follows; any difference remains an explicit source-admission finding."
           diff -u baseline.out narrow.out
-          
+      - name: Qualify released-base port in the exact toolkit candidate (diagnostic only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = 996b7c9007caa20dc64888678313d7cb38fd5a46
+          cp Cargo.lock "$RUNNER_TEMP/toolkit-original.lock"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = 'oauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }'
+          assert s.count(old) == 1
+          candidate = Path(os.environ["RUNNER_TEMP"]) / "oauth2-narrow"
+          assert candidate.is_dir()
+          p.write_text(s.replace(old, 'oauth2 = { path = "' + str(candidate) + '" }'))
+          PY
+          cargo +1.100.0 metadata --format-version 1 --all-features > "$RUNNER_TEMP/toolkit-ported-metadata.json"
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          d = Path(os.environ["RUNNER_TEMP"])
+          a = tomllib.loads((d / "toolkit-original.lock").read_text())
+          b = tomllib.loads(Path("Cargo.lock").read_text())
+          def ids(x):
+              return {(p["name"], p["version"], p.get("source", "path")) for p in x["package"]}
+          print("Removed package identities:", sorted(ids(a)-ids(b)))
+          print("Added package identities:", sorted(ids(b)-ids(a)))
+          assert all(p["name"] != "chrono" for p in b["package"])
+          m = json.loads((d / "toolkit-ported-metadata.json").read_text())
+          oauth = [p for p in m["packages"] if p["name"] == "oauth2"]
+          assert len(oauth) == 1 and oauth[0]["version"] == "5.0.0" and oauth[0]["source"] is None
+          assert Path(oauth[0]["manifest_path"]).parent == d / "oauth2-narrow"
+          t = [n for n in m["resolve"]["nodes"] if n["id"] in {p["id"] for p in m["packages"] if p["name"] == "time" and p["version"] == "0.3.55"}]
+          assert len(t) == 1 and "large-dates" in t[0]["features"]
+          print("Unified time features:", t[0]["features"])
+          print("Chrono-free full integrated lock; exact released-base OAuth2 port selected.")
+          PY
+          git diff --stat
+          git diff -- Cargo.lock
+          cargo +1.100.0 test --locked -p mcp-toolkit-auth --all-features --lib
+          cargo +1.100.0 test --locked -p mcp-toolkit-http --all-features --lib
+          cargo +1.100.0 check --locked -p mcp-toolkit --all-features
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 check --locked -p mcp-toolkit-auth --all-features
+          echo "Diagnostic only: no source admission, no governance pass, no production pin."
