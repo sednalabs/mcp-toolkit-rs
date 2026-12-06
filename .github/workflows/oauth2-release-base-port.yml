@@ -1,0 +1,324 @@
+name: OAuth2 released-base narrow port qualification
+on:
+  push:
+    branches: [diagnostics/w19008-oauth2-release-base-port]
+permissions: {}
+jobs:
+  release-base:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Apply exact captured three-file patch to checksum-verified release, test and compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc +1.100.0 --version
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 https://static.crates.io/crates/oauth2/oauth2-5.0.0.crate -o oauth2.crate
+          echo '51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d  oauth2.crate' | sha256sum -c -
+          tar -xf oauth2.crate
+          cp -a oauth2-5.0.0 oauth2-narrow
+          cd oauth2-narrow
+          cp Cargo.toml.orig Cargo.toml
+          cat > "$RUNNER_TEMP/narrow.patch" <<'PATCH'
+          diff --git a/Cargo.toml b/Cargo.toml
+          --- a/Cargo.toml
+          +++ b/Cargo.toml
+          @@ -49,6 +49,7 @@ required-features = ["reqwest-blocking"]
+           
+           [dependencies]
+           base64 = ">= 0.21, <0.23"
+          +jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
+           thiserror = "1.0"
+           http = "1.0"
+           rand = "0.8"
+          @@ -58,7 +59,6 @@ serde_json = "1.0"
+           sha2 = "0.10"
+           ureq = { version = "2", optional = true }
+           url = { version = "2.1", features = ["serde"] }
+          -chrono = { version = "0.4.31", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
+           serde_path_to_error = "0.1.2"
+           
+           [target.'cfg(target_arch = "wasm32")'.dependencies]
+          diff --git a/src/devicecode.rs b/src/devicecode.rs
+          --- a/src/devicecode.rs
+          +++ b/src/devicecode.rs
+          @@ -8,7 +8,7 @@ use crate::{
+               TokenIntrospectionResponse, TokenResponse, TokenUrl, UserCode,
+           };
+           
+          -use chrono::{DateTime, Utc};
+          +use jiff::Timestamp;
+           use serde::de::DeserializeOwned;
+           use serde::{Deserialize, Serialize};
+           
+          @@ -87,7 +87,7 @@ where
+                       extra_params: Vec::new(),
+                       token_url,
+                       dev_auth_resp: auth_response,
+          -            time_fn: Arc::new(Utc::now),
+          +            time_fn: Arc::new(Timestamp::now),
+                       max_backoff_interval: None,
+                       _phantom: PhantomData,
+                   }
+          @@ -215,7 +215,7 @@ where
+               pub(crate) extra_params: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+               pub(crate) token_url: &'a TokenUrl,
+               pub(crate) dev_auth_resp: &'a DeviceAuthorizationResponse<EF>,
+          -    pub(crate) time_fn: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync + 'b>,
+          +    pub(crate) time_fn: Arc<dyn Fn() -> Timestamp + Send + Sync + 'b>,
+               pub(crate) max_backoff_interval: Option<Duration>,
+               pub(crate) _phantom: PhantomData<(TR, EF)>,
+           }
+          @@ -252,7 +252,7 @@ where
+               /// This function is used while polling the authorization server.
+               pub fn set_time_fn<'t, T>(self, time_fn: T) -> DeviceAccessTokenRequest<'a, 't, TR, EF>
+               where
+          -        T: Fn() -> DateTime<Utc> + Send + Sync + 't,
+          +        T: Fn() -> Timestamp + Send + Sync + 't,
+               {
+                   DeviceAccessTokenRequest {
+                       auth_type: self.auth_type,
+          @@ -445,24 +445,24 @@ where
+               fn compute_timeout<RE>(
+                   &self,
+                   timeout: Option<Duration>,
+          -    ) -> Result<DateTime<Utc>, RequestTokenError<RE, DeviceCodeErrorResponse>>
+          +    ) -> Result<Timestamp, RequestTokenError<RE, DeviceCodeErrorResponse>>
+               where
+                   RE: Error + 'static,
+               {
+                   // Calculate the request timeout - if the user specified a timeout,
+                   // use that, otherwise use the value given by the device authorization
+                   // response.
+                   let timeout_dur = timeout.unwrap_or_else(|| self.dev_auth_resp.expires_in());
+          -        let chrono_timeout = chrono::Duration::from_std(timeout_dur).map_err(|e| {
+          +        let jiff_timeout = jiff::SignedDuration::try_from(timeout_dur).map_err(|e| {
+                       RequestTokenError::Other(format!(
+          -                "failed to convert `{timeout_dur:?}` to `chrono::Duration`: {e}"
+          +                "failed to convert `{timeout_dur:?}` to `jiff::SignedDuration`: {e}"
+                       ))
+                   })?;
+           
+                   // Calculate the DateTime at which the request times out.
+                   let timeout_dt = (*self.time_fn)()
+          -            .checked_add_signed(chrono_timeout)
+          -            .ok_or_else(|| RequestTokenError::Other("failed to calculate timeout".to_string()))?;
+          +            .checked_add(jiff_timeout)
+          +            .map_err(|_| RequestTokenError::Other("failed to calculate timeout".to_string()))?;
+           
+                   Ok(timeout_dt)
+               }
+          @@ -716,9 +716,9 @@ mod tests {
+                   StandardDeviceAuthorizationResponse, TokenResponse,
+               };
+           
+          -    use chrono::{DateTime, Utc};
+               use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+               use http::{HeaderValue, Response, StatusCode};
+          +    use jiff::Timestamp;
+           
+               use std::time::Duration;
+           
+          @@ -914,14 +914,14 @@ mod tests {
+                   fn new() -> Self {
+                       Self { times: (0..) }
+                   }
+          -        fn next(&mut self) -> DateTime<Utc> {
+          +        fn next(&mut self) -> Timestamp {
+                       let next_value = self.times.next().unwrap();
+          -            DateTime::from_timestamp(next_value, 0).unwrap()
+          +            Timestamp::from_second(next_value).unwrap()
+                   }
+               }
+           
+               /// Creates a time function that increments by one second each time.
+          -    fn mock_time_fn() -> impl Fn() -> DateTime<Utc> + Send + Sync {
+          +    fn mock_time_fn() -> impl Fn() -> Timestamp + Send + Sync {
+                   let timer = std::sync::Mutex::new(IncreasingTime::new());
+                   move || timer.lock().unwrap().next()
+               }
+          diff --git a/src/introspection.rs b/src/introspection.rs
+          --- a/src/introspection.rs
+          +++ b/src/introspection.rs
+          @@ -5,8 +5,7 @@ use crate::{
+               RevocableToken, Scope, SyncHttpClient, TokenResponse, TokenType,
+           };
+           
+          -use chrono::serde::ts_seconds_option;
+          -use chrono::{DateTime, Utc};
+          +use jiff::{fmt::serde::timestamp::second::optional as ts_seconds_option, Timestamp};
+           use serde::de::DeserializeOwned;
+           use serde::{Deserialize, Serialize};
+           
+          @@ -224,15 +223,15 @@ pub trait TokenIntrospectionResponse: Debug + DeserializeOwned + Serialize {
+               /// OPTIONAL.  Integer timestamp, measured in the number of seconds
+               /// since January 1 1970 UTC, indicating when this token will expire,
+               /// as defined in JWT [RFC7519](https://tools.ietf.org/html/rfc7519).
+          -    fn exp(&self) -> Option<DateTime<Utc>>;
+          +    fn exp(&self) -> Option<Timestamp>;
+               /// OPTIONAL.  Integer timestamp, measured in the number of seconds
+               /// since January 1 1970 UTC, indicating when this token was
+               /// originally issued, as defined in JWT [RFC7519](https://tools.ietf.org/html/rfc7519).
+          -    fn iat(&self) -> Option<DateTime<Utc>>;
+          +    fn iat(&self) -> Option<Timestamp>;
+               /// OPTIONAL.  Integer timestamp, measured in the number of seconds
+               /// since January 1 1970 UTC, indicating when this token is not to be
+               /// used before, as defined in JWT [RFC7519](https://tools.ietf.org/html/rfc7519).
+          -    fn nbf(&self) -> Option<DateTime<Utc>>;
+          +    fn nbf(&self) -> Option<Timestamp>;
+               /// OPTIONAL.  Subject of the token, as defined in JWT [RFC7519](https://tools.ietf.org/html/rfc7519).
+               /// Usually a machine-readable identifier of the resource owner who
+               /// authorized this token.
+          @@ -281,15 +280,15 @@ where
+               #[serde(skip_serializing_if = "Option::is_none")]
+               #[serde(with = "ts_seconds_option")]
+               #[serde(default)]
+          -    exp: Option<DateTime<Utc>>,
+          +    exp: Option<Timestamp>,
+               #[serde(skip_serializing_if = "Option::is_none")]
+               #[serde(with = "ts_seconds_option")]
+               #[serde(default)]
+          -    iat: Option<DateTime<Utc>>,
+          +    iat: Option<Timestamp>,
+               #[serde(skip_serializing_if = "Option::is_none")]
+               #[serde(with = "ts_seconds_option")]
+               #[serde(default)]
+          -    nbf: Option<DateTime<Utc>>,
+          +    nbf: Option<Timestamp>,
+               #[serde(skip_serializing_if = "Option::is_none")]
+               sub: Option<String>,
+               #[serde(skip_serializing_if = "Option::is_none")]
+          @@ -356,15 +355,15 @@ where
+                   self.token_type = token_type;
+               }
+               /// Sets the `set_exp` field.
+          -    pub fn set_exp(&mut self, exp: Option<DateTime<Utc>>) {
+          +    pub fn set_exp(&mut self, exp: Option<Timestamp>) {
+                   self.exp = exp;
+               }
+               /// Sets the `set_iat` field.
+          -    pub fn set_iat(&mut self, iat: Option<DateTime<Utc>>) {
+          +    pub fn set_iat(&mut self, iat: Option<Timestamp>) {
+                   self.iat = iat;
+               }
+               /// Sets the `set_nbf` field.
+          -    pub fn set_nbf(&mut self, nbf: Option<DateTime<Utc>>) {
+          +    pub fn set_nbf(&mut self, nbf: Option<Timestamp>) {
+                   self.nbf = nbf;
+               }
+               /// Sets the `set_sub` field.
+          @@ -419,15 +418,15 @@ where
+                   self.token_type.as_ref()
+               }
+           
+          -    fn exp(&self) -> Option<DateTime<Utc>> {
+          +    fn exp(&self) -> Option<Timestamp> {
+                   self.exp
+               }
+           
+          -    fn iat(&self) -> Option<DateTime<Utc>> {
+          +    fn iat(&self) -> Option<Timestamp> {
+                   self.iat
+               }
+           
+          -    fn nbf(&self) -> Option<DateTime<Utc>> {
+          +    fn nbf(&self) -> Option<Timestamp> {
+                   self.nbf
+               }
+           
+          @@ -454,9 +453,9 @@ mod tests {
+               use crate::tests::{mock_http_client, new_client};
+               use crate::{AccessToken, AuthType, ClientId, IntrospectionUrl, RedirectUrl, Scope};
+           
+          -    use chrono::DateTime;
+               use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+               use http::{HeaderValue, Response, StatusCode};
+          +    use jiff::Timestamp;
+           
+               #[test]
+               fn test_token_introspection_successful_with_basic_auth_minimal_response() {
+          @@ -574,15 +573,15 @@ mod tests {
+                       introspection_response.token_type
+                   );
+                   assert_eq!(
+          -            Some(DateTime::from_timestamp(1604073517, 0).unwrap()),
+          +            Some(Timestamp::from_second(1604073517).unwrap()),
+                       introspection_response.exp
+                   );
+                   assert_eq!(
+          -            Some(DateTime::from_timestamp(1604073217, 0).unwrap()),
+          +            Some(Timestamp::from_second(1604073217).unwrap()),
+                       introspection_response.iat
+                   );
+                   assert_eq!(
+          -            Some(DateTime::from_timestamp(1604073317, 0).unwrap()),
+          +            Some(Timestamp::from_second(1604073317).unwrap()),
+                       introspection_response.nbf
+                   );
+                   assert_eq!(Some("demo".to_string()), introspection_response.sub);
+          PATCH
+          git apply --check "$RUNNER_TEMP/narrow.patch"
+          git apply "$RUNNER_TEMP/narrow.patch"
+          echo "Narrow patch and changed source fingerprints:"
+          sha256sum "$RUNNER_TEMP/narrow.patch" Cargo.toml src/devicecode.rs src/introspection.rs
+          diff -qr ../oauth2-5.0.0 . | tee "$RUNNER_TEMP/changed-files.txt" || test "$?" -eq 1
+          cargo +1.100.0 generate-lockfile
+          python3 - <<'PY'
+          import tomllib
+          p = tomllib.load(open("Cargo.lock","rb"))["package"]
+          assert not any(x["name"] == "chrono" for x in p), "Chrono remains in candidate lock"
+          print("Chrono absent in complete standalone lock")
+          print("Resolved Jiff and base64:", [(x["name"],x["version"]) for x in p if x["name"] in ("jiff","base64")])
+          PY
+          cargo +1.100.0 test --locked --lib --no-default-features
+          cd "$RUNNER_TEMP"
+          for variant in baseline narrow; do
+            mkdir -p "probe-$variant/src"
+            cat > "probe-$variant/Cargo.toml" <<'TOML'
+          [package]
+          name = "oauth2-release-base-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          serde_json = "1"
+          TOML
+            if [ "$variant" = baseline ]; then
+              printf '%s\n' 'oauth2 = { path = "../oauth2-5.0.0", default-features = false }' >> "probe-$variant/Cargo.toml"
+            else
+              printf '%s\n' 'oauth2 = { path = "../oauth2-narrow", default-features = false }' >> "probe-$variant/Cargo.toml"
+            fi
+            cat > "probe-$variant/src/main.rs" <<'RUST'
+          use oauth2::basic::BasicTokenIntrospectionResponse;
+          use serde_json::{json, Value};
+          fn main() {
+              for field in ["exp", "iat", "nbf"] {
+                  for value in [Value::Null, json!(-62135596800i64), json!(-1), json!(0),
+                      json!(1604073517), json!("1604073517"), json!(1.5), json!(true), json!({})] {
+                      let mut input = json!({"active": true});
+                      input[field] = value.clone();
+                      let result = serde_json::from_value::<BasicTokenIntrospectionResponse>(input);
+                      if value.is_i64() || value.is_null() {
+                          let output = serde_json::to_value(result.unwrap()).unwrap();
+                          if value.is_null() { assert!(output.get(field).is_none()); }
+                          else { assert_eq!(output[field], value); }
+                      } else { assert!(result.is_err()); }
+                      println!("ordinary {field} {value}");
+                  }
+                  for value in [json!(253402214399i64), json!(253402214400i64), json!(253402300799i64),
+                                json!(253402300800i64), json!(i64::MIN), json!(i64::MAX)] {
+                      let mut input = json!({"active": true});
+                      input[field] = value.clone();
+                      println!("boundary {field} {value} {}", serde_json::from_value::<BasicTokenIntrospectionResponse>(input).is_ok());
+                  }
+              }
+          }
+          RUST
+            (cd "probe-$variant"; cargo +1.100.0 generate-lockfile; cargo +1.100.0 run --locked --quiet) > "$variant.out"
+            cat "$variant.out"
+          done
+          diff -u <(grep '^ordinary ' baseline.out) <(grep '^ordinary ' narrow.out)
+          echo "Full boundary differential follows; any difference remains an explicit source-admission finding."
+          diff -u baseline.out narrow.out
+          
