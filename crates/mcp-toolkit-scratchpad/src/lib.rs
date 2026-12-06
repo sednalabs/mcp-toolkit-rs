@@ -16,12 +16,15 @@
 //! * DuckDB file/external scan primitives are denied.
 //! * Sessions, tables, rows, SQL size, memory, and query runtime are bounded.
 
+mod backend;
 pub mod error;
+mod native;
 pub mod scratchpad;
 pub mod sql_safety;
 #[cfg(feature = "tokio")]
 pub mod tokio_support;
 
+pub use backend::{Column, Param, Rows, ScratchpadConnection};
 pub use error::ScratchpadError;
 pub use scratchpad::{
     DuckDbEngine, ScratchpadCancelToken, ScratchpadDropTableStats, ScratchpadEngine,

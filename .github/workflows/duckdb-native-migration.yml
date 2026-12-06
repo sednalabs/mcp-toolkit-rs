@@ -1,0 +1,102 @@
+name: DuckDB native migration qualification
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/duckdb-native-migration/**'
+      - '.github/workflows/duckdb-native-migration.yml'
+      - 'crates/mcp-toolkit-scratchpad/**'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve isolated candidate from current workspace lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          cp Cargo.lock experiments/duckdb-native-migration/Cargo.lock
+          cd experiments/duckdb-native-migration
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-metadata.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          names = {p["name"] for p in lock["package"]}
+          bad = {n for n in names if n == "chrono" or n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          assert not bad, sorted(bad)
+          native = [p for p in lock["package"] if p["name"] == "libduckdb-sys"]
+          assert len(native) == 1 and native[0]["version"] == "1.10506.1"
+          seed = tomllib.loads(Path("../../Cargo.lock").read_text())
+          original = [p for p in seed["package"] if p["name"] == "libduckdb-sys"]
+          assert len(original) == 1 and native[0]["checksum"] == original[0]["checksum"]
+          print("Isolated locked graph contains no Chrono or Rust Arrow")
+          PY
+          cargo +1.100.0 tree --locked --edges normal,build,dev
+          git diff --exit-code -- ../../Cargo.lock
+      - name: Compile and exercise native candidate
+        working-directory: experiments/duckdb-native-migration
+        run: cargo +1.100.0 test --locked --all-targets -- --nocapture
+      - name: Check formatting
+        if: always()
+        working-directory: experiments/duckdb-native-migration
+        run: cargo +1.100.0 fmt --all --check
+      - name: Compare candidate with the existing binding and database files
+        working-directory: experiments/duckdb-native-migration/legacy-oracle
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/experiments/duckdb-native-migration/target
+        run: |
+          set -euo pipefail
+          cp ../../../Cargo.lock Cargo.lock
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-legacy-oracle.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          seed = tomllib.loads(Path("../../../Cargo.lock").read_text())
+          def engine(lock):
+              return [(p["version"], p["checksum"]) for p in lock["package"] if p["name"] == "libduckdb-sys"]
+          assert engine(lock) == engine(seed) and len(engine(lock)) == 1
+          PY
+          cargo +1.100.0 test --locked -- --nocapture
+
+  integrated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Resolve and record exact candidate lock delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          # Draft-only diagnostic: retain the seed, resolve without updating
+          # unrelated packages, and show the exact required lockfile changes.
+          cargo +1.100.0 metadata --format-version 1 > "$RUNNER_TEMP/duckdb-integrated-metadata.json"
+          git diff -- Cargo.lock
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          names = {p["name"] for p in lock["package"]}
+          assert not {n for n in names if n == "duckdb" or n == "arrow" or n.startswith("arrow-")}
+          print("Integrated workspace lock has no high-level DuckDB or Rust Arrow")
+          PY
+      - name: Exercise integrated scratchpad with resolved lock
+        run: cargo +1.100.0 test --locked -p mcp-toolkit-scratchpad --all-features -- --nocapture
+      - name: Require committed lock to match Cargo resolution
+        if: always()
+        run: git diff --exit-code -- Cargo.lock
