@@ -701,8 +701,7 @@ unsafe fn read_cell(
             STRUCT => {
                 let mut object = Map::new();
                 for i in 0..ffi::duckdb_struct_type_child_count(ty.0) {
-                    let name =
-                        NativeString(sedna_duckdb_struct_name(ty.0, i)).copy(budget)?;
+                    let name = NativeString(sedna_duckdb_struct_name(ty.0, i)).copy(budget)?;
                     let child = ffi::duckdb_struct_vector_get_child(v, i);
                     let value = read_cell(child, row, len, budget, depth + 1)?;
                     if object.insert(name, value).is_some() {
