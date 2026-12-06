@@ -48,6 +48,17 @@ pub enum FusionError {
     InvalidId,
 }
 
+impl std::fmt::Display for FusionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InputLimit => "retrieval input limit exceeded",
+            Self::InvalidId => "invalid retrieval candidate identifier",
+        })
+    }
+}
+
+impl std::error::Error for FusionError {}
+
 /// One candidate with evidence local to the authorized input windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusedCandidate<'a> {
@@ -77,14 +88,14 @@ impl<'a> RankedChannel<'a> {
     }
 }
 
-fn score(lexical: Option<u16>, semantic: Option<u16>, k: u16) -> (u128, u128) {
-    let k = u128::from(k);
+fn score(lexical: Option<u16>, semantic: Option<u16>, k: u16) -> (u64, u64) {
+    let k = u64::from(k);
     match (lexical, semantic) {
         (Some(a), Some(b)) => {
-            let (a, b) = (k + u128::from(a), k + u128::from(b));
+            let (a, b) = (k + u64::from(a), k + u64::from(b));
             (a + b, a * b)
         }
-        (Some(r), None) | (None, Some(r)) => (1, k + u128::from(r)),
+        (Some(r), None) | (None, Some(r)) => (1, k + u64::from(r)),
         (None, None) => (0, 1),
     }
 }
@@ -92,12 +103,14 @@ fn score(lexical: Option<u16>, semantic: Option<u16>, k: u16) -> (u128, u128) {
 /// Rank canonical exact matches first, then use reciprocal-rank fusion:
 /// each available channel contributes 1/(k + rank). Ties use ascending ID
 /// byte order. Multiple exact matches use this same score/ID order within
-/// the exact tier; their input order is ignored. Ranks are one-based after per-channel deduplication. Exact
-/// matches may be supplied by an independent authorized lookup.
+/// the exact tier; their input order is ignored. Ranks are one-based after
+/// per-channel deduplication. Exact matches may come from an independent
+/// authorized lookup.
 ///
 /// Only ranks, not scores from different backends, are compared. Ordering
-/// uses exact integer arithmetic: each denominator is below 2^34 and
-/// cross products fit in u128. The output is not a confidence estimate.
+/// uses exact integer arithmetic. Each smoothed rank is below 2^17, so
+/// numerators are below 2^18, denominators below 2^34, and cross products
+/// below 2^52. The output is not a confidence estimate.
 pub fn fuse_authorized<'a>(
     exact: &[&'a str],
     lexical: RankedChannel<'a>,
@@ -144,21 +157,25 @@ pub fn fuse_authorized<'a>(
         }
     }
 
-    let mut candidates: Vec<_> = records.into_values().collect();
     let k = limits.rank_constant.get();
-    candidates.sort_unstable_by(|a, b| {
-        let (an, ad) = score(a.lexical_rank, a.semantic_rank, k);
-        let (bn, bd) = score(b.lexical_rank, b.semantic_rank, k);
+    let mut scored: Vec<_> = records
+        .into_values()
+        .map(|candidate| {
+            let rank_score = score(candidate.lexical_rank, candidate.semantic_rank, k);
+            (candidate, rank_score)
+        })
+        .collect();
+    scored.sort_unstable_by(|(a, (an, ad)), (b, (bn, bd))| {
         b.exact_match
             .cmp(&a.exact_match)
             .then_with(|| (bn * ad).cmp(&(an * bd)))
             .then_with(|| a.id.cmp(b.id))
     });
     let max_results = usize::from(limits.max_results.get());
-    let output_truncated = candidates.len() > max_results;
-    candidates.truncate(max_results);
+    let output_truncated = scored.len() > max_results;
+    scored.truncate(max_results);
     Ok(FusionResult {
-        candidates,
+        candidates: scored.into_iter().map(|(candidate, _)| candidate).collect(),
         lexical: lexical_state,
         semantic: semantic_state,
         output_truncated,
@@ -279,9 +296,28 @@ mod tests {
     }
 
     #[test]
+    fn fusion_errors_expose_human_readable_standard_errors() {
+        let cases = [
+            (FusionError::InputLimit, "retrieval input limit exceeded"),
+            (
+                FusionError::InvalidId,
+                "invalid retrieval candidate identifier",
+            ),
+        ];
+        for (error, message) in cases {
+            let error: &dyn std::error::Error = &error;
+            assert_eq!(error.to_string(), message);
+            assert!(error.source().is_none());
+        }
+    }
+
+    #[test]
     fn maximum_rank_and_smoothing_fit_exact_comparison() {
         let (n, d) = score(Some(u16::MAX), Some(u16::MAX), u16::MAX);
         let (single_n, single_d) = score(Some(u16::MAX), None, u16::MAX);
         assert_eq!(n * single_d, 2 * single_n * d);
+        assert!(n * d < 1_u64 << 52);
+        let (near_n, near_d) = score(Some(u16::MAX - 1), Some(u16::MAX), u16::MAX);
+        assert!(near_n * d > n * near_d);
     }
 }
