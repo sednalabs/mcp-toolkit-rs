@@ -2,6 +2,10 @@
 // 1.5.6 entry points can throw (e.g. copy allocations and enum GetValue).
 // Compile against the exact bundled header, not a redeclared ABI.
 #include "duckdb.h"
+// libduckdb-sys 1.10506.1 publishes the exact bundled engine include
+// directory. The internal header is used only to inspect vector type;
+// no hand-written layout or numeric enum assumptions cross the ABI.
+#include "duckdb/common/types/vector.hpp"
 
 namespace {
 template <class F, class T>
@@ -14,20 +18,34 @@ T catch_or(F f, T failure) noexcept {
 }
 } // namespace
 
-extern "C" duckdb_selection_vector sedna_duckdb_create_selection(idx_t size) noexcept {
-    return catch_or([&] { return duckdb_create_selection_vector(size); },
-                    static_cast<duckdb_selection_vector>(nullptr));
-}
-
 extern "C" duckdb_logical_type sedna_duckdb_column_type(duckdb_vector vector) noexcept {
     return catch_or([&] { return duckdb_vector_get_column_type(vector); },
                     static_cast<duckdb_logical_type>(nullptr));
 }
 
-extern "C" int sedna_duckdb_copy_vector(duckdb_vector src, duckdb_vector dst,
-                                       duckdb_selection_vector sel, idx_t count) noexcept {
+// Exact DuckDB 1.5.6: stream-c.cpp calls QueryResult::Fetch(), which
+// calls DataChunk::Flatten(), which calls Vector::Flatten(). Still check
+// every vector before a Rust decoder uses raw storage: future changes or
+// a non-flat nested child must fail closed, not cause an out-of-bounds read.
+extern "C" int sedna_duckdb_is_flat(duckdb_vector vector) noexcept {
+    if (!vector) {
+        return 0;
+    }
     return catch_or([&] {
-        duckdb_vector_copy_sel(src, dst, sel, count, 0, 0);
+        auto v = reinterpret_cast<duckdb::Vector *>(vector);
+        return v->GetVectorType() == duckdb::VectorType::FLAT_VECTOR ? 1 : 0;
+    }, 0);
+}
+
+// Distinguish a throwing native fetch from normal end-of-result. DuckDB's
+// own catch is std::exception-only and setting error metadata may allocate.
+extern "C" int sedna_duckdb_fetch_chunk(duckdb_result result, duckdb_data_chunk *chunk) noexcept {
+    if (!chunk) {
+        return 0;
+    }
+    *chunk = nullptr;
+    return catch_or([&] {
+        *chunk = duckdb_fetch_chunk(result);
         return 1;
     }, 0);
 }

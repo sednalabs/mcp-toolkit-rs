@@ -24,13 +24,11 @@ type Result<T> = std::result::Result<T, &'static str>;
 // frame: the bundled-header C++ boundary converts those failures to null
 // or a zero status without exposing engine error text.
 unsafe extern "C" {
-    fn sedna_duckdb_create_selection(size: ffi::idx_t) -> ffi::duckdb_selection_vector;
     fn sedna_duckdb_column_type(vector: ffi::duckdb_vector) -> ffi::duckdb_logical_type;
-    fn sedna_duckdb_copy_vector(
-        src: ffi::duckdb_vector,
-        dst: ffi::duckdb_vector,
-        sel: ffi::duckdb_selection_vector,
-        count: ffi::idx_t,
+    fn sedna_duckdb_is_flat(vector: ffi::duckdb_vector) -> std::ffi::c_int;
+    fn sedna_duckdb_fetch_chunk(
+        result: ffi::duckdb_result,
+        chunk: *mut ffi::duckdb_data_chunk,
     ) -> std::ffi::c_int;
     fn sedna_duckdb_struct_name(
         ty: ffi::duckdb_logical_type,
@@ -361,7 +359,10 @@ impl NativeResult {
                 });
             }
             loop {
-                let chunk = Chunk(ffi::duckdb_fetch_chunk(self.0));
+                let mut chunk = Chunk(ptr::null_mut());
+                if sedna_duckdb_fetch_chunk(self.0, &mut chunk.0) != 1 {
+                    return Err("DuckDB fetch failed");
+                }
                 if chunk.0.is_null() {
                     if !ffi::duckdb_result_error(&mut self.0).is_null() {
                         return Err("DuckDB fetch failed");
@@ -372,7 +373,9 @@ impl NativeResult {
                 if ffi::duckdb_data_chunk_get_column_count(chunk.0) != columns {
                     return Err("inconsistent column count");
                 }
-                // Normalize result vectors before reading physical buffers.
+                // The pinned engine's Fetch() normalizes result vectors.
+                // read_cell independently checks physical representation
+                // before reading a vector or any of its nested children.
                 if size == 0 {
                     continue;
                 }
@@ -382,7 +385,7 @@ impl NativeResult {
                 let row_count = usize::try_from(size).map_err(|_| "row count overflow")?;
                 let column_count = usize::try_from(columns).map_err(|_| "column count overflow")?;
                 // Charge at least one value per row and one per cell before
-                // allocating a normalization vector or Rust row storage.
+                // allocating Rust row storage.
                 let minimum = column_count
                     .checked_add(1)
                     .and_then(|width| width.checked_mul(row_count))
@@ -391,17 +394,15 @@ impl NativeResult {
                     return Err("value budget exceeded");
                 }
                 budget.values -= row_count;
-                let selection = Selection::identity(size)?;
                 let mut projected = Vec::new();
                 projected.resize_with(row_count, Vec::new);
-                // Decode one normalized column at a time. Holding every
-                // duplicate native vector until the end of the chunk would
-                // unnecessarily amplify native allocations for wide results.
+                // Read only borrowed engine buffers. In particular, do not
+                // duplicate strings or recursively expand a nested vector
+                // before the output value/byte budget is charged.
                 for col in 0..columns {
                     let source = ffi::duckdb_data_chunk_get_vector(chunk.0, col);
-                    let flat = Flat::copy(source, &selection, size)?;
                     for (row, values) in projected.iter_mut().enumerate() {
-                        values.push(read_cell(flat.0, row as ffi::idx_t, size, &mut budget, 0)?);
+                        values.push(read_cell(source, row as ffi::idx_t, size, &mut budget, 0)?);
                     }
                 }
                 output.rows.extend(projected);
@@ -426,75 +427,6 @@ impl Drop for Chunk {
             if !self.0.is_null() {
                 ffi::duckdb_destroy_data_chunk(&mut self.0);
             }
-        }
-    }
-}
-
-struct Selection(ffi::duckdb_selection_vector);
-
-impl Selection {
-    unsafe fn identity(size: ffi::idx_t) -> Result<Self> {
-        // SAFETY: The native selection owns exactly size writable indices.
-        let size32 = u32::try_from(size).map_err(|_| "selection size overflow")?;
-        let selection = Self(unsafe { sedna_duckdb_create_selection(size) });
-        if selection.0.is_null() {
-            return Err("selection allocation failed");
-        }
-        let data = unsafe { ffi::duckdb_selection_vector_get_data_ptr(selection.0) };
-        if data.is_null() {
-            return Err("selection data missing");
-        }
-        for i in 0..size32 {
-            unsafe { data.add(i as usize).write(i) };
-        }
-        Ok(selection)
-    }
-}
-
-impl Drop for Selection {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: Only the owner destroys the selection.
-            unsafe { ffi::duckdb_destroy_selection_vector(self.0) }
-        }
-    }
-}
-
-struct Flat(ffi::duckdb_vector);
-
-impl Flat {
-    unsafe fn copy(
-        source: ffi::duckdb_vector,
-        selection: &Selection,
-        size: ffi::idx_t,
-    ) -> Result<Self> {
-        if source.is_null() {
-            return Err("missing source vector");
-        }
-        // SAFETY: The source belongs to the held result chunk. The selection
-        // is identity over size rows. DuckDB 1.5.6 VectorOperations::Copy
-        // resolves constant/dictionary/sequence representations and recursively
-        // copies nested values into the newly allocated flat destination.
-        let ty = LogicalType(unsafe { sedna_duckdb_column_type(source) });
-        if ty.0.is_null() {
-            return Err("missing source type");
-        }
-        let result = Self(unsafe { ffi::duckdb_create_vector(ty.0, size) });
-        if result.0.is_null() {
-            return Err("flat vector allocation failed");
-        }
-        if unsafe { sedna_duckdb_copy_vector(source, result.0, selection.0, size) } != 1 {
-            return Err("native vector copy failed");
-        }
-        Ok(result)
-    }
-}
-
-impl Drop for Flat {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: The flat vector is uniquely owned and no decoded value borrows it.
-            unsafe { ffi::duckdb_destroy_vector(&mut self.0) }
         }
     }
 }
@@ -625,8 +557,15 @@ unsafe fn read_cell(
     if v.is_null() || row >= len || depth > 32 {
         return Err("invalid vector bounds or nesting");
     }
-    // SAFETY: Live vector; validity mask may be null for all-valid columns.
+    // The public C API does not distinguish a missing validity mask from
+    // a non-flat representation. Check the actual pinned-engine vector
+    // type before accessing either the mask or any raw data. This also
+    // guards each reachable nested child, not just the chunk's root.
+    // SAFETY: Live vector borrowed from the owned result chunk.
     unsafe {
+        if sedna_duckdb_is_flat(v) != 1 {
+            return Err("non-flat fetched vector");
+        }
         let mask = ffi::duckdb_vector_get_validity(v);
         if !mask.is_null() && !ffi::duckdb_validity_row_is_valid(mask, row) {
             return Ok(Value::Null);
@@ -948,6 +887,24 @@ mod tests {
             )
             .is_err());
         assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+
+    #[test]
+    fn borrowed_nested_projection_enforces_budget_and_recovers() {
+        let mut conn = Connection::open(None).expect("open");
+        let sql = "SELECT [repeat('x', 128), repeat('y', 128)] FROM range(64)";
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(&[], Limits { bytes: 100, ..LIMITS })
+            .is_err());
+        assert!(conn
+            .prepare("SELECT [1, 2, 3, 4] FROM range(64)")
+            .expect("prepare")
+            .query(&[], Limits { values: 150, ..LIMITS })
+            .is_err());
+        let rows = query(&mut conn, "SELECT [1, NULL, 3], NULL::INTEGER[]");
+        assert_eq!(rows.rows, vec![vec![json!([1, null, 3]), Value::Null]]);
     }
 
     #[test]

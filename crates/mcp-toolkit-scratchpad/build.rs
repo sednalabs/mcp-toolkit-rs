@@ -26,7 +26,13 @@ fn main() {
         .cpp(true)
         .file(source)
         .include(include)
-        .define("DUCKDB_STATIC_BUILD", None);
+        .define("DUCKDB_STATIC_BUILD", None)
+        .flag_if_supported("-std=c++11");
+    // Match libduckdb-sys's bundled cc build profile when including its
+    // exact internal vector declaration. No layout is redeclared here.
+    if !matches!(env::var("DEBUG").as_deref(), Ok(v) if v != "false" && v != "0") {
+        build.define("NDEBUG", None);
+    }
     if build.get_compiler().is_like_msvc() {
         build.flag("/EHsc");
     } else {
