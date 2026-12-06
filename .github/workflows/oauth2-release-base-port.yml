@@ -419,6 +419,128 @@ jobs:
           diff -u <(grep '^ordinary ' baseline.out) <(grep '^ordinary ' narrow.out)
           echo "Full boundary differential follows; any difference remains an explicit source-admission finding."
           diff -u baseline.out narrow.out
+      - name: Qualify and repair device deadline boundary in the disposable release port
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          from pathlib import Path
+          # Test the exact arithmetic used by the published release, not an assumed
+          # calendar approximation. Neither variant performs any HTTP requests.
+          old_helper = """
+          #[cfg(test)]
+          fn probe_original_deadline(now: DateTime<Utc>, dur: Duration) -> Option<DateTime<Utc>> {
+              now.checked_add_signed(chrono::Duration::from_std(dur).ok()?)
+          }
+          """
+          new_helper = """
+          // Keep the original DateTime<Utc> instant and TimeDelta bounds.
+          fn checked_device_deadline(now: Timestamp, dur: Duration) -> Option<Timestamp> {
+              const MIN_SECOND: i64 = -8334601228800;
+              const MAX_SECOND: i64 = 8210266876799;
+              if !(MIN_SECOND..=MAX_SECOND).contains(&now.unix_timestamp()) ||
+                  dur > Duration::from_millis(i64::MAX as u64) {
+                  return None;
+              }
+              // Normalize after checking the instant: the old clock was always UTC.
+              let now = now.to_offset(time::UtcOffset::UTC);
+              let end = now.checked_add(time::Duration::try_from(dur).ok()?)?;
+              (MIN_SECOND..=MAX_SECOND).contains(&end.unix_timestamp()).then_some(end)
+          }
+          """
+          test = """
+          #[cfg(test)]
+          #[test]
+          fn deadline_differential_probe() {
+              let clocks = [-8334601228800i64, -8334601228799, -1, 0, 1, 1604073517,
+                  253402300799, 8210266876798, 8210266876799];
+              let durations = [
+                  Duration::ZERO, Duration::from_nanos(1), Duration::from_nanos(999999999),
+                  Duration::from_secs(1), Duration::new(1, 1), Duration::from_secs(30),
+                  Duration::from_secs(3600), Duration::from_secs(8210266876799),
+                  Duration::from_secs(16644868105599), Duration::from_secs(16644868105600),
+                  Duration::from_millis(i64::MAX as u64),
+                  Duration::from_millis(i64::MAX as u64) + Duration::from_nanos(1),
+                  Duration::from_secs(u64::MAX),
+              ];
+              for second in clocks {
+                  for nano in [0, 1, 999999998, 999999999] {
+                      let now = CLOCK;
+                      for (i, dur) in durations.iter().enumerate() {
+                          let result = CALC(now, *dur).map(|d| OUTPUT);
+                          println!("deadline {second} {nano} {i} {result:?}");
+                      }
+                  }
+              }
+          }
+          """
+          base = Path("oauth2-5.0.0/src/devicecode.rs")
+          orig = base.read_text()
+          assert "checked_add_signed(chrono_timeout)" in orig
+          assert "chrono::Duration::from_std(timeout_dur)" in orig
+          base.write_text(orig + old_helper + test.replace("CLOCK", "DateTime::from_timestamp(second, nano).unwrap()")
+              .replace("CALC", "probe_original_deadline").replace("OUTPUT", "(d.timestamp(), d.timestamp_subsec_nanos())"))
+          candidate = Path("oauth2-narrow/src/devicecode.rs")
+          s = candidate.read_text()
+          # First reproduce the uncorrected candidate's arithmetic independently.
+          old_calc = """
+          #[cfg(test)]
+          fn probe_uncorrected_deadline(now: Timestamp, dur: Duration) -> Option<Timestamp> {
+              now.checked_add(time::Duration::try_from(dur).ok()?)
+          }
+          """
+          candidate_test = test.replace("CLOCK", "Timestamp::from_unix_timestamp(second).unwrap().replace_nanosecond(nano).unwrap()").replace("OUTPUT", "(d.unix_timestamp(), d.nanosecond())")
+          candidate.write_text(s + old_calc + candidate_test.replace("CALC", "probe_uncorrected_deadline"))
+          # Save the exact production-shaped replacement for after reproduction.
+          start = s.index("        let time_timeout = time::Duration::try_from(timeout_dur)")
+          end = s.index("        Ok(timeout_dt)", start)
+          assert "checked_add(time_timeout)" in s[start:end]
+          replacement = '''        if timeout_dur > Duration::from_millis(i64::MAX as u64) {
+                      return Err(RequestTokenError::Other("failed to convert timeout duration".to_string()));
+                  }
+                  let timeout_dt = checked_device_deadline((*self.time_fn)(), timeout_dur)
+                      .ok_or_else(|| RequestTokenError::Other("failed to calculate timeout".to_string()))?;
+
+          '''
+          corrected = s[:start] + replacement + s[end:] + new_helper
+          corrected += candidate_test.replace("CALC", "checked_device_deadline")
+          corrected += """
+          #[cfg(test)]
+          #[test]
+          fn deadline_rejects_out_of_domain_clock_and_normalizes_offset() {
+              for second in [-8334601228801, 8210266876800] {
+                  let now = Timestamp::from_unix_timestamp(second).unwrap();
+                  assert!(checked_device_deadline(now, Duration::ZERO).is_none());
+              }
+              let utc = Timestamp::from_unix_timestamp(0).unwrap();
+              let offset = utc.to_offset(time::UtcOffset::from_hms(5, 30, 0).unwrap());
+              let end = checked_device_deadline(offset, Duration::from_secs(1)).unwrap();
+              assert_eq!(end.unix_timestamp(), 1);
+              assert_eq!(end.offset(), time::UtcOffset::UTC);
+          }
+          """
+          Path("deadline-corrected.rs").write_text(corrected)
+          PY
+          (cd oauth2-5.0.0; cargo +1.100.0 test --lib --no-default-features deadline_differential_probe -- --nocapture) > baseline-deadline.log
+          (cd oauth2-narrow; cargo +1.100.0 test --locked --lib --no-default-features deadline_differential_probe -- --nocapture) > candidate-deadline.log
+          grep '^deadline ' baseline-deadline.log > baseline-deadline.out
+          grep '^deadline ' candidate-deadline.log > candidate-deadline.out
+          test "$(wc -l < baseline-deadline.out)" = 468
+          test "$(wc -l < candidate-deadline.out)" = 468
+          echo 'Uncorrected deadline comparison (diagnostic; differences are expected):'
+          diff -u baseline-deadline.out candidate-deadline.out || test "$?" -eq 1
+          cp deadline-corrected.rs oauth2-narrow/src/devicecode.rs
+          cd oauth2-narrow
+          cargo +1.100.0 test --locked --lib --no-default-features deadline_differential_probe -- --nocapture > ../corrected-deadline.log
+          grep '^deadline ' ../corrected-deadline.log > ../corrected-deadline.out
+          test "$(wc -l < ../corrected-deadline.out)" = 468
+          diff -u ../baseline-deadline.out ../corrected-deadline.out
+          echo 'Corrected deadline comparison matched all 468 observations'
+          cargo +1.100.0 test --locked --lib --no-default-features
+          cargo +1.100.0 test --locked --lib
+          sha256sum Cargo.toml src/devicecode.rs src/introspection.rs
+          echo 'Non-leap-second timestamp arithmetic only: public Rust clock type and leap-second representation remain source-admission considerations.'
       - name: Qualify released-base port in the exact toolkit candidate (diagnostic only)
         shell: bash
         run: |
