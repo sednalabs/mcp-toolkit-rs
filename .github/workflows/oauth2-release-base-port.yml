@@ -1,4 +1,4 @@
-name: OAuth2 released-base narrow port qualification
+name: OAuth2 released-base range-preserving alternative qualification
 on:
   push:
     branches: [diagnostics/w19008-oauth2-release-base-port]
@@ -261,6 +261,72 @@ jobs:
           PATCH
           git apply --check "$RUNNER_TEMP/narrow.patch"
           git apply "$RUNNER_TEMP/narrow.patch"
+          # Alternative maintained time representation, pinned to the toolkit candidate's
+          # existing lock version. Deliberately preserve the original accepted whole-second
+          # interval; do not widen it to time's large-dates range.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = 'jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, 'time = { version = "=0.3.55", default-features = false, features = ["std", "large-dates"] }'))
+          p = Path("src/devicecode.rs")
+          s = p.read_text().replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;")
+          s = s.replace("Timestamp::now", "Timestamp::now_utc").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
+          s = s.replace("jiff::SignedDuration", "time::Duration").replace("jiff_timeout", "time_timeout")
+          s = s.replace('.map_err(|_| RequestTokenError::Other("failed to calculate timeout".to_string()))?', '.ok_or_else(|| RequestTokenError::Other("failed to calculate timeout".to_string()))?')
+          assert "jiff" not in s
+          p.write_text(s)
+          p = Path("src/introspection.rs")
+          s = p.read_text()
+          old = 'use jiff::{fmt::serde::timestamp::second::optional as ts_seconds_option, Timestamp};'
+          assert s.count(old) == 1
+          s = s.replace(old, 'use time::OffsetDateTime as Timestamp;')
+          s = s.replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
+          # Keep the serde boundary strictly integer and the old Chrono whole-second domain.
+          # Constants are independently checked against the baseline Chrono 0.4.45 type below.
+          module = '''
+          mod ts_seconds_option {
+              use super::Timestamp;
+              use serde::{Deserialize, Deserializer, Serializer};
+              use serde::de::Error as _;
+              use serde::ser::Error as _;
+
+              const MIN_SECOND: i64 = -8334601228800;
+              const MAX_SECOND: i64 = 8210266876799;
+
+              fn in_original_range(second: i64) -> bool {
+                  (MIN_SECOND..=MAX_SECOND).contains(&second)
+              }
+
+              pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Timestamp>, D::Error> {
+                  Option::<i64>::deserialize(deserializer)?.map(|second| {
+                      if !in_original_range(second) {
+                          return Err(D::Error::custom("timestamp outside original supported range"));
+                      }
+                      Timestamp::from_unix_timestamp(second).map_err(D::Error::custom)
+                  }).transpose()
+              }
+
+              pub fn serialize<S: Serializer>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error> {
+                  match value {
+                      None => serializer.serialize_none(),
+                      Some(timestamp) => {
+                          let second = timestamp.unix_timestamp();
+                          if !in_original_range(second) {
+                              return Err(S::Error::custom("timestamp outside original supported range"));
+                          }
+                          serializer.serialize_i64(second)
+                      }
+                  }
+              }
+          }
+          '''
+          s += module
+          assert "jiff" not in s
+          p.write_text(s)
+          PY
           echo "Narrow patch and changed source fingerprints:"
           sha256sum "$RUNNER_TEMP/narrow.patch" Cargo.toml src/devicecode.rs src/introspection.rs
           diff -qr ../oauth2-5.0.0 . | tee "$RUNNER_TEMP/changed-files.txt" || test "$?" -eq 1
@@ -273,6 +339,7 @@ jobs:
           print("Resolved Jiff and base64:", [(x["name"],x["version"]) for x in p if x["name"] in ("jiff","base64")])
           PY
           cargo +1.100.0 test --locked --lib --no-default-features
+          cargo +1.100.0 test --locked --lib
           cd "$RUNNER_TEMP"
           for variant in baseline narrow; do
             mkdir -p "probe-$variant/src"
@@ -285,7 +352,7 @@ jobs:
           serde_json = "1"
           TOML
             if [ "$variant" = baseline ]; then
-              printf '%s\n' 'oauth2 = { path = "../oauth2-5.0.0", default-features = false }' >> "probe-$variant/Cargo.toml"
+              printf '%s\n' 'oauth2 = { path = "../oauth2-5.0.0", default-features = false }' 'chrono = { version = "=0.4.45", default-features = false }' >> "probe-$variant/Cargo.toml"
             else
               printf '%s\n' 'oauth2 = { path = "../oauth2-narrow", default-features = false }' >> "probe-$variant/Cargo.toml"
             fi
@@ -294,6 +361,8 @@ jobs:
           use serde_json::{json, Value};
           fn main() {
               for field in ["exp", "iat", "nbf"] {
+                  let missing = serde_json::from_value::<BasicTokenIntrospectionResponse>(json!({"active":true})).unwrap();
+                  assert!(serde_json::to_value(missing).unwrap().get(field).is_none());
                   for value in [Value::Null, json!(-62135596800i64), json!(-1), json!(0),
                       json!(1604073517), json!("1604073517"), json!(1.5), json!(true), json!({})] {
                       let mut input = json!({"active": true});
@@ -306,17 +375,40 @@ jobs:
                       } else { assert!(result.is_err()); }
                       println!("ordinary {field} {value}");
                   }
-                  for value in [json!(253402214399i64), json!(253402214400i64), json!(253402300799i64),
-                                json!(253402300800i64), json!(i64::MIN), json!(i64::MAX)] {
+                  let mut seconds = vec![253402214399i64,253402214400,253402300799,253402300800,
+                      -8334601228801,-8334601228800,-8334601228799,8210266876798,8210266876799,8210266876800,
+                      i64::MIN,i64::MAX];
+                  // Deterministic samples both inside and outside the old calendar interval.
+                  let mut state = 17u64;
+                  for _ in 0..512 {
+                      state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                      seconds.push((state % 20_000_000_000_000) as i64 - 10_000_000_000_000);
+                  }
+                  for second in seconds {
+                      let value = json!(second);
                       let mut input = json!({"active": true});
                       input[field] = value.clone();
-                      println!("boundary {field} {value} {}", serde_json::from_value::<BasicTokenIntrospectionResponse>(input).is_ok());
+                      let result = serde_json::from_value::<BasicTokenIntrospectionResponse>(input);
+                      if let Ok(decoded) = result.as_ref() {
+                          assert_eq!(serde_json::to_value(decoded).unwrap()[field], value);
+                      }
+                      println!("boundary {field} {value} {}", result.is_ok());
                   }
               }
           }
           RUST
+            if [ "$variant" = baseline ]; then
+              python3 - "$RUNNER_TEMP/probe-baseline/src/main.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          p.write_text(s.replace("fn main() {", "fn main() {\n    assert_eq!(chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp(), -8334601228800);\n    assert_eq!(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp(), 8210266876799);"))
+          PY
+            fi
             (cd "probe-$variant"; cargo +1.100.0 generate-lockfile; cargo +1.100.0 run --locked --quiet) > "$variant.out"
-            cat "$variant.out"
+            grep "^ordinary " "$variant.out"
+            echo "Total deterministic observations: $(wc -l < "$variant.out")"
           done
           diff -u <(grep '^ordinary ' baseline.out) <(grep '^ordinary ' narrow.out)
           echo "Full boundary differential follows; any difference remains an explicit source-admission finding."
