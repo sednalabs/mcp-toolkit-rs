@@ -71,3 +71,54 @@ jobs:
         run: cargo +1.100.0 test --locked -p mcp-toolkit-core -p mcp-toolkit-auth -p mcp-toolkit-http -p mcp-toolkit-server --all-features
       - name: Check complete workspace
         run: cargo +1.100.0 check --locked --workspace --all-features
+
+
+  redshift-qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sednalabs/redshift-mcp
+          ref: 76dadcdcabd3451eddd8389555dca399130e8780
+          persist-credentials: false
+      - name: Resolve published CBOR dependency and immutable SDK candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 76dadcdcabd3451eddd8389555dca399130e8780
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = "31e83f4f752001d2afc386254a4d17b5eab5f419"
+          assert s.count(old) == 2
+          p.write_text(s.replace(old, "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"))
+          PY
+          cargo +1.100.0 update -p rmcp -p rmcp-macros -p cbor-diag
+          cargo +1.100.0 update -p cbor-diag --precise 0.1.13
+          cargo +1.100.0 metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/redshift-metadata.json"
+          python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          edges = [(p["name"], p["version"], d) for p in packages for d in p.get("dependencies", []) if d == "chrono" or d.startswith("chrono ")]
+          print("Redshift locked incoming Chrono edges:", edges)
+          assert not any(p["name"] == "chrono" for p in packages), edges
+          for name in ("rmcp", "rmcp-macros"):
+              matches = [p for p in packages if p["name"] == name]
+              assert len(matches) == 1 and matches[0]["source"].endswith("#2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7"), matches
+          matches = [p for p in packages if p["name"] == "cbor-diag"]
+          assert len(matches) == 1 and matches[0]["version"] == "0.1.13" and matches[0]["checksum"] == "e24857694f32616b928c28176f66aa976df9e92aacc02f2b08139864c12ff6da", matches
+          PY
+          git diff -- Cargo.toml Cargo.lock
+      - name: Qualify offline Redshift contracts and unchanged AWS wire fixtures
+        shell: bash
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          set -euo pipefail
+          cargo +1.100.0 fmt --all --check
+          cargo +1.100.0 clippy --locked --all-targets --all-features -- -D warnings
+          cargo +1.100.0 test --locked --all-targets --all-features
