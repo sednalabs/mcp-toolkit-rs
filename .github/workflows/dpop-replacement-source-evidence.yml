@@ -1,0 +1,35 @@
+name: DPoP replacement source evidence
+on:
+  push:
+    branches: [w19008-dpop-020-source-evidence]
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify immutable published archive and inspect without executing crate code
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, pathlib, tarfile, urllib.request, tomllib
+          url = 'https://static.crates.io/crates/oauth-dpop/oauth-dpop-0.2.0.crate'
+          expected = 'e378a27c97b3ce904b85bc146972efe195515ea05eae272036e0776e3238143d'
+          with urllib.request.urlopen(url, timeout=30) as response:
+              archive = response.read(4 * 1024 * 1024 + 1)
+          assert len(archive) <= 4 * 1024 * 1024, 'archive exceeds inspection budget'
+          actual = hashlib.sha256(archive).hexdigest()
+          assert actual == expected, actual
+          print('Verified archive SHA256:', actual)
+          with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as tar:
+              members = [m for m in tar if m.isfile()]
+              assert sum(m.size for m in members) <= 8 * 1024 * 1024
+              print('File inventory:', json.dumps([m.name for m in members]))
+              for m in members:
+                  name = pathlib.PurePosixPath(m.name)
+                  if name.name in ('Cargo.toml', 'Cargo.toml.orig', '.cargo_vcs_info.json') or ('src' in name.parts and any('verif' in p or 'nonce' in p or 'replay' in p for p in name.parts) and name.suffix == '.rs'):
+                      print('---', json.dumps(m.name), '---')
+                      for i, line in enumerate(tar.extractfile(m).read().decode('utf-8').splitlines(), 1):
+                          # Prefix every untrusted source line; never execute it.
+                          print(f'{i:5d}: {line}')
+          PY
