@@ -91,7 +91,8 @@ fn score(lexical: Option<u16>, semantic: Option<u16>, k: u16) -> (u128, u128) {
 
 /// Rank canonical exact matches first, then use reciprocal-rank fusion:
 /// each available channel contributes 1/(k + rank). Ties use ascending ID
-/// byte order. Ranks are one-based after per-channel deduplication. Exact
+/// byte order. Multiple exact matches use this same score/ID order within
+/// the exact tier; their input order is ignored. Ranks are one-based after per-channel deduplication. Exact
 /// matches may be supplied by an independent authorized lookup.
 ///
 /// Only ranks, not scores from different backends, are compared. Ordering
@@ -111,7 +112,7 @@ pub fn fuse_authorized<'a>(
         }
         if ids
             .iter()
-            .any(|id| id.trim().is_empty() || id.len() > usize::from(limits.max_id_bytes.get()))
+            .any(|id| id.len() > usize::from(limits.max_id_bytes.get()) || id.trim().is_empty())
         {
             return Err(FusionError::InvalidId);
         }
@@ -196,6 +197,21 @@ mod tests {
         assert_eq!(
             result.candidates.iter().map(|c| c.id).collect::<Vec<_>>(),
             ["exact", "common", "amber", "blue"]
+        );
+    }
+
+    #[test]
+    fn exact_tier_uses_score_then_id_not_input_order() {
+        let r = fuse_authorized(
+            &["z-exact", "b-exact", "a-exact"],
+            available(&["other", "b-exact"]),
+            RankedChannel::Disabled,
+            limits(),
+        )
+        .unwrap();
+        assert_eq!(
+            r.candidates.iter().map(|c| c.id).collect::<Vec<_>>(),
+            ["b-exact", "a-exact", "z-exact", "other"]
         );
     }
 
