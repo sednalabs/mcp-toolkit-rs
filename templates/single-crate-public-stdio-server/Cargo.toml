@@ -22,5 +22,6 @@ tempfile = "=3.27.0"
 
 # Cargo does not inherit the toolkit root patch into generated applications.
 [patch.crates-io]
-rmcp = { git = "https://github.com/sednalabs/rust-sdk", rev = "31e83f4f752001d2afc386254a4d17b5eab5f419" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
-rmcp-macros = { git = "https://github.com/sednalabs/rust-sdk", rev = "31e83f4f752001d2afc386254a4d17b5eab5f419" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+rmcp = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+rmcp-macros = { git = "https://github.com/sednalabs/rust-sdk", rev = "2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7" } # DevSkim: ignore DS173237 because this immutable public commit ID is source identity, not a credential.
+oauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }

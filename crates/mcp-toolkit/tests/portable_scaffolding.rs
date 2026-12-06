@@ -91,12 +91,20 @@ fn current_clone_preserves_license_and_git_while_pinning_every_toolkit_dependenc
             }
         }
     }
+    assert_dependency_patches(&manifest);
+}
+
+fn assert_dependency_patches(generated: &toml_edit::DocumentMut) {
     let root_manifest = manifest_at_toolkit_root();
-    for package in ["rmcp", "rmcp-macros"] {
+    for package in ["rmcp", "rmcp-macros", "oauth2"] {
         for key in ["git", "rev"] {
+            let expected = root_manifest["patch"]["crates-io"][package][key]
+                .as_str()
+                .expect("root dependency patch must have a source and immutable revision");
             assert_eq!(
-                manifest["patch"]["crates-io"][package][key].as_str(),
-                root_manifest["patch"]["crates-io"][package][key].as_str()
+                generated["patch"]["crates-io"][package][key].as_str(),
+                Some(expected),
+                "generated {package} patch must match the root {key}"
             );
         }
     }
@@ -127,6 +135,7 @@ fn every_git_dependency_uses_its_actual_package_version_for_wildcard_policy() {
             }
             successful(project.generate(&options));
             let generated = manifest(project.0.path());
+            assert_dependency_patches(&generated);
             let mut found = 0;
             for section in ["dependencies", "dev-dependencies"] {
                 let Some(dependencies) = generated.get(section).and_then(toml_edit::Item::as_table)
