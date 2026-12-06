@@ -40,6 +40,46 @@ unsafe extern "C" {
         ty: ffi::duckdb_logical_type,
         index: ffi::idx_t,
     ) -> *mut std::ffi::c_char;
+    fn sedna_duckdb_bind_null(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_boolean(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: bool,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_int64(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: i64,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_uint64(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: u64,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_double(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: f64,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_varchar_length(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: *const std::ffi::c_char,
+        len: ffi::idx_t,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_bind_blob(
+        stmt: ffi::duckdb_prepared_statement,
+        index: ffi::idx_t,
+        value: *const std::ffi::c_void,
+        len: ffi::idx_t,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_execute_prepared(
+        stmt: ffi::duckdb_prepared_statement,
+        result: *mut ffi::duckdb_result,
+    ) -> ffi::duckdb_state;
     #[cfg(test)]
     fn sedna_duckdb_boundary_probe() -> std::ffi::c_int;
 }
@@ -249,18 +289,18 @@ impl Statement<'_> {
             for (i, param) in params.iter().enumerate() {
                 let n = (i + 1) as ffi::idx_t;
                 success(match *param {
-                    Param::Null => ffi::duckdb_bind_null(self.handle, n),
-                    Param::Bool(v) => ffi::duckdb_bind_boolean(self.handle, n, v),
-                    Param::I64(v) => ffi::duckdb_bind_int64(self.handle, n, v),
-                    Param::U64(v) => ffi::duckdb_bind_uint64(self.handle, n, v),
-                    Param::F64(v) => ffi::duckdb_bind_double(self.handle, n, v),
-                    Param::Text(v) => ffi::duckdb_bind_varchar_length(
+                    Param::Null => sedna_duckdb_bind_null(self.handle, n),
+                    Param::Bool(v) => sedna_duckdb_bind_boolean(self.handle, n, v),
+                    Param::I64(v) => sedna_duckdb_bind_int64(self.handle, n, v),
+                    Param::U64(v) => sedna_duckdb_bind_uint64(self.handle, n, v),
+                    Param::F64(v) => sedna_duckdb_bind_double(self.handle, n, v),
+                    Param::Text(v) => sedna_duckdb_bind_varchar_length(
                         self.handle,
                         n,
                         v.as_ptr().cast(),
                         v.len() as ffi::idx_t,
                     ),
-                    Param::Blob(v) => ffi::duckdb_bind_blob(
+                    Param::Blob(v) => sedna_duckdb_bind_blob(
                         self.handle,
                         n,
                         v.as_ptr().cast(),
@@ -268,7 +308,7 @@ impl Statement<'_> {
                     ),
                 })?;
             }
-            success(ffi::duckdb_execute_prepared(self.handle, &mut result.0))?;
+            success(sedna_duckdb_execute_prepared(self.handle, &mut result.0))?;
         }
         Ok(result)
     }
