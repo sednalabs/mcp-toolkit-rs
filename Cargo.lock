@@ -2175,6 +2175,7 @@ dependencies = [
 name = "mcp-toolkit-scratchpad"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "libduckdb-sys",
  "mcp-toolkit-observability",
  "mcp-toolkit-policy-core",

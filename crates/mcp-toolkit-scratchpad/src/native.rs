@@ -19,6 +19,31 @@ use std::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+// DuckDB 1.5.6's C API does not catch C++ exceptions in all vector
+// allocation/copy functions. Do not let a foreign exception cross a Rust
+// frame: the bundled-header C++ boundary converts those failures to null
+// or a zero status without exposing engine error text.
+unsafe extern "C" {
+    fn sedna_duckdb_create_selection(size: ffi::idx_t) -> ffi::duckdb_selection_vector;
+    fn sedna_duckdb_column_type(vector: ffi::duckdb_vector) -> ffi::duckdb_logical_type;
+    fn sedna_duckdb_copy_vector(
+        src: ffi::duckdb_vector,
+        dst: ffi::duckdb_vector,
+        sel: ffi::duckdb_selection_vector,
+        count: ffi::idx_t,
+    ) -> std::ffi::c_int;
+    fn sedna_duckdb_struct_name(
+        ty: ffi::duckdb_logical_type,
+        index: ffi::idx_t,
+    ) -> *mut std::ffi::c_char;
+    fn sedna_duckdb_enum_value(
+        ty: ffi::duckdb_logical_type,
+        index: ffi::idx_t,
+    ) -> *mut std::ffi::c_char;
+    #[cfg(test)]
+    fn sedna_duckdb_boundary_probe() -> std::ffi::c_int;
+}
+
 struct Inner {
     db: ffi::duckdb_database,
     conn: ffi::duckdb_connection,
@@ -371,7 +396,7 @@ impl Selection {
     unsafe fn identity(size: ffi::idx_t) -> Result<Self> {
         // SAFETY: The native selection owns exactly size writable indices.
         let size32 = u32::try_from(size).map_err(|_| "selection size overflow")?;
-        let selection = Self(unsafe { ffi::duckdb_create_selection_vector(size) });
+        let selection = Self(unsafe { sedna_duckdb_create_selection(size) });
         if selection.0.is_null() {
             return Err("selection allocation failed");
         }
@@ -410,7 +435,7 @@ impl Flat {
         // is identity over size rows. DuckDB 1.5.6 VectorOperations::Copy
         // resolves constant/dictionary/sequence representations and recursively
         // copies nested values into the newly allocated flat destination.
-        let ty = LogicalType(unsafe { ffi::duckdb_vector_get_column_type(source) });
+        let ty = LogicalType(unsafe { sedna_duckdb_column_type(source) });
         if ty.0.is_null() {
             return Err("missing source type");
         }
@@ -418,7 +443,9 @@ impl Flat {
         if result.0.is_null() {
             return Err("flat vector allocation failed");
         }
-        unsafe { ffi::duckdb_vector_copy_sel(source, result.0, selection.0, size, 0, 0) };
+        if unsafe { sedna_duckdb_copy_vector(source, result.0, selection.0, size) } != 1 {
+            return Err("native vector copy failed");
+        }
         Ok(result)
     }
 }
@@ -564,7 +591,7 @@ unsafe fn read_cell(
         if !mask.is_null() && !ffi::duckdb_validity_row_is_valid(mask, row) {
             return Ok(Value::Null);
         }
-        let ty = LogicalType(ffi::duckdb_vector_get_column_type(v));
+        let ty = LogicalType(sedna_duckdb_column_type(v));
         if ty.0.is_null() {
             return Err("missing vector type");
         }
@@ -675,7 +702,7 @@ unsafe fn read_cell(
                 let mut object = Map::new();
                 for i in 0..ffi::duckdb_struct_type_child_count(ty.0) {
                     let name =
-                        NativeString(ffi::duckdb_struct_type_child_name(ty.0, i)).copy(budget)?;
+                        NativeString(sedna_duckdb_struct_name(ty.0, i)).copy(budget)?;
                     let child = ffi::duckdb_struct_vector_get_child(v, i);
                     let value = read_cell(child, row, len, budget, depth + 1)?;
                     if object.insert(name, value).is_some() {
@@ -695,7 +722,7 @@ unsafe fn read_cell(
                     return Err("invalid enum index");
                 }
                 json!(
-                    NativeString(ffi::duckdb_enum_dictionary_value(ty.0, index as ffi::idx_t))
+                    NativeString(sedna_duckdb_enum_value(ty.0, index as ffi::idx_t))
                         .copy(budget)?
                 )
             }
@@ -740,6 +767,13 @@ mod tests {
             .expect("prepare")
             .query(&[], LIMITS)
             .expect("query")
+    }
+
+    #[test]
+    fn cpp_exception_boundary_returns_failure() {
+        // The probe deliberately throws inside the same catch helper used
+        // by native allocation/copy. It never unwinds into Rust.
+        assert_eq!(unsafe { sedna_duckdb_boundary_probe() }, 0);
     }
 
     #[test]

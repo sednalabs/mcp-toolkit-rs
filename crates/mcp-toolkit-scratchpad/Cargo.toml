@@ -30,3 +30,6 @@ tempfile = "3.25.0"
 thiserror = "2.0.18"
 tokio = { version = "1.49.0", features = ["macros", "rt"], optional = true }
 tracing = "0.1.44"
+
+[build-dependencies]
+cc = "1"
