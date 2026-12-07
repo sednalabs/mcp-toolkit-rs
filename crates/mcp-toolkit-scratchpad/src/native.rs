@@ -24,6 +24,17 @@ type Result<T> = std::result::Result<T, &'static str>;
 // frame: the bundled-header C++ boundary converts those failures to null
 // or a zero status without exposing engine error text.
 unsafe extern "C" {
+    fn sedna_duckdb_open(
+        path: *const std::ffi::c_char,
+        out: *mut ffi::duckdb_database,
+    ) -> ffi::duckdb_state;
+    fn sedna_duckdb_prepare(
+        connection: ffi::duckdb_connection,
+        query: *const std::ffi::c_char,
+        out: *mut ffi::duckdb_prepared_statement,
+    ) -> ffi::duckdb_state;
+    #[cfg(test)]
+    fn sedna_duckdb_prepare_failure_probe(connection: ffi::duckdb_connection) -> std::ffi::c_int;
     fn sedna_duckdb_column_type(vector: ffi::duckdb_vector) -> ffi::duckdb_logical_type;
     fn sedna_duckdb_is_flat(vector: ffi::duckdb_vector) -> std::ffi::c_int;
     fn sedna_duckdb_fetch_chunk(
@@ -194,7 +205,7 @@ impl Connection {
         // SAFETY: Valid optional C string; output handles start null and are
         // owned by inner even on partial failure.
         unsafe {
-            success(ffi::duckdb_open(
+            success(sedna_duckdb_open(
                 path.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
                 &mut inner.db,
             ))?;
@@ -247,7 +258,7 @@ impl Connection {
         };
         // SAFETY: The prepared handle borrows the exclusive connection for its lifetime.
         unsafe {
-            success(ffi::duckdb_prepare(
+            success(sedna_duckdb_prepare(
                 self.inner.conn,
                 sql.as_ptr(),
                 &mut stmt.handle,
@@ -766,6 +777,23 @@ mod tests {
             result.rows,
             vec![vec![json!(42)], vec![json!("text")], vec![Value::Null]]
         );
+    }
+
+    #[test]
+    fn prepare_failure_does_not_publish_handle_and_connection_recovers() {
+        let mut conn = Connection::open(None).expect("open");
+        // SAFETY: The test borrows the live connection exclusively.
+        assert_eq!(
+            unsafe { sedna_duckdb_prepare_failure_probe(conn.inner.conn) },
+            1
+        );
+        assert!(conn.prepare("SELECT FROM").is_err());
+        let rows = conn
+            .prepare("SELECT CAST(? AS BIGINT)")
+            .expect("prepare after injected failure")
+            .query(&[Param::I64(42)], LIMITS)
+            .expect("bound query");
+        assert_eq!(rows.rows, vec![vec![json!(42)]]);
     }
 
     #[test]

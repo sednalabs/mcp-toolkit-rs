@@ -6,6 +6,9 @@
 // directory. The internal header is used only to inspect vector type;
 // no hand-written layout or numeric enum assumptions cross the ABI.
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/main/capi/capi_internal.hpp"
+#include <memory>
+#include <new>
 
 namespace {
 template <class F, class T>
@@ -17,6 +20,54 @@ T catch_or(F f, T failure) noexcept {
     }
 }
 } // namespace
+
+// The exact engine allocates DatabaseWrapper before its own catch.
+extern "C" duckdb_state sedna_duckdb_open(const char *path, duckdb_database *out) noexcept {
+    if (!out) return DuckDBError;
+    *out = nullptr;
+    return catch_or([&] { return duckdb_open(path, out); }, DuckDBError);
+}
+
+namespace {
+// DuckDB 1.5.6 publishes its prepared handle before populating the
+// allocating name cache; its catch deletes the wrapper without clearing out.
+// Keep ownership private until all fallible initialization completes.
+duckdb_state prepare_owned(duckdb_connection connection, const char *query,
+                           duckdb_prepared_statement *out, bool inject_failure) noexcept {
+    if (!out) return DuckDBError;
+    *out = nullptr;
+    if (!connection || !query) return DuckDBError;
+    return catch_or([&] {
+        std::unique_ptr<duckdb::PreparedStatementWrapper> wrapper(
+            new duckdb::PreparedStatementWrapper());
+        auto conn = reinterpret_cast<duckdb::Connection *>(connection);
+        wrapper->statement = conn->Prepare(query);
+        if (!wrapper->statement || wrapper->statement->HasError()) return DuckDBError;
+        for (auto &kv : wrapper->statement->named_param_map) {
+            wrapper->param_index_to_name[kv.second] = kv.first;
+            if (inject_failure) throw std::bad_alloc();
+        }
+        *out = reinterpret_cast<duckdb_prepared_statement>(wrapper.release());
+        return DuckDBSuccess;
+    }, DuckDBError);
+}
+} // namespace
+
+extern "C" duckdb_state sedna_duckdb_prepare(duckdb_connection connection, const char *query,
+                                            duckdb_prepared_statement *out) noexcept {
+    return prepare_owned(connection, query, out, false);
+}
+
+// Called only by a Rust unit test, not an MCP path.
+extern "C" int sedna_duckdb_prepare_failure_probe(duckdb_connection connection) noexcept {
+    duckdb_prepared_statement out = nullptr;
+    auto state = prepare_owned(connection, "SELECT CAST(? AS BIGINT)", &out, true);
+    if (out) {
+        duckdb_destroy_prepare(&out);
+        return 0;
+    }
+    return state == DuckDBError ? 1 : 0;
+}
 
 extern "C" duckdb_logical_type sedna_duckdb_column_type(duckdb_vector vector) noexcept {
     return catch_or([&] { return duckdb_vector_get_column_type(vector); },
