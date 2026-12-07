@@ -280,10 +280,340 @@ jobs:
           target = '[target.\'cfg(target_arch = "wasm32")\'.dependencies]'
           assert s.count(target) == 1
           s = s.replace(target, target + '\n' + 'time = { version = "=0.3.55", default-features = false, features = ["wasm-bindgen"] }')
-          # The released base advertised an obsolete 1.71 MSRV. The port requires
-          # the selected time release's actual MSRV; declare it conservatively.
-          assert s.count('rust-version = "1.71"') == 1
-          p.write_text(s.replace('rust-version = "1.71"', 'rust-version = "1.83"'))
+          # Read the actual checksum-verified released manifest rather than
+          # assuming the unreleased branch's MSRV. Declare the tested toolkit
+          # MSRV for this diagnostic port, not a promise of a lower compiler.
+          import tomllib, re
+          baseline_msrv = tomllib.loads(s)["package"]["rust-version"]
+          print("Released base declared MSRV:", baseline_msrv)
+          s, count = re.subn(r'(?m)^rust-version\s*=\s*"[^"]+"\s*
+          p = Path("src/devicecode.rs")
+          s = p.read_text().replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;")
+          s = s.replace("Timestamp::now", "Timestamp::now_utc").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
+          s = s.replace("jiff::SignedDuration", "time::Duration").replace("jiff_timeout", "time_timeout")
+          s = s.replace('.map_err(|_| RequestTokenError::Other("failed to calculate timeout".to_string()))?', '.ok_or_else(|| RequestTokenError::Other("failed to calculate timeout".to_string()))?')
+          assert "jiff" not in s
+          p.write_text(s)
+          p = Path("src/introspection.rs")
+          s = p.read_text()
+          old = 'use jiff::{fmt::serde::timestamp::second::optional as ts_seconds_option, Timestamp};'
+          assert s.count(old) == 1
+          s = s.replace(old, 'use time::OffsetDateTime as Timestamp;')
+          s = s.replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
+          # Keep the serde boundary strictly integer and the old Chrono whole-second domain.
+          # Constants are independently checked against the baseline Chrono 0.4.45 type below.
+          module = '''
+          mod ts_seconds_option {
+              use super::Timestamp;
+              use serde::{Deserialize, Deserializer, Serializer};
+              use serde::de::Error as _;
+              use serde::ser::Error as _;
+
+              const MIN_SECOND: i64 = -8334601228800;
+              const MAX_SECOND: i64 = 8210266876799;
+
+              fn in_original_range(second: i64) -> bool {
+                  (MIN_SECOND..=MAX_SECOND).contains(&second)
+              }
+
+              pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Timestamp>, D::Error> {
+                  Option::<i64>::deserialize(deserializer)?.map(|second| {
+                      if !in_original_range(second) {
+                          return Err(D::Error::custom("timestamp outside original supported range"));
+                      }
+                      Timestamp::from_unix_timestamp(second).map_err(D::Error::custom)
+                  }).transpose()
+              }
+
+              pub fn serialize<S: Serializer>(value: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error> {
+                  match value {
+                      None => serializer.serialize_none(),
+                      Some(timestamp) => {
+                          let second = timestamp.unix_timestamp();
+                          if !in_original_range(second) {
+                              return Err(S::Error::custom("timestamp outside original supported range"));
+                          }
+                          serializer.serialize_i64(second)
+                      }
+                  }
+              }
+          }
+          '''
+          s += module
+          assert "jiff" not in s
+          p.write_text(s)
+          PY
+          echo "Narrow patch and changed source fingerprints:"
+          sha256sum "$RUNNER_TEMP/narrow.patch" Cargo.toml src/devicecode.rs src/introspection.rs
+          diff -qr ../oauth2-5.0.0 . | tee "$RUNNER_TEMP/changed-files.txt" || test "$?" -eq 1
+          cargo +1.100.0 generate-lockfile
+          python3 - <<'PY'
+          import tomllib
+          p = tomllib.load(open("Cargo.lock","rb"))["package"]
+          assert not any(x["name"] == "chrono" for x in p), "Chrono remains in candidate lock"
+          print("Chrono absent in complete standalone lock")
+          print("Resolved Jiff and base64:", [(x["name"],x["version"]) for x in p if x["name"] in ("jiff","base64")])
+          PY
+          cargo +1.100.0 test --locked --lib --no-default-features
+          cargo +1.100.0 test --locked --lib
+          cd "$RUNNER_TEMP"
+          for variant in baseline narrow; do
+            mkdir -p "probe-$variant/src"
+            cat > "probe-$variant/Cargo.toml" <<'TOML'
+          [package]
+          name = "oauth2-release-base-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          serde_json = "1"
+          TOML
+            if [ "$variant" = baseline ]; then
+              printf '%s\n' 'oauth2 = { path = "../oauth2-5.0.0", default-features = false }' 'chrono = { version = "=0.4.45", default-features = false }' >> "probe-$variant/Cargo.toml"
+            else
+              printf '%s\n' 'oauth2 = { path = "../oauth2-narrow", default-features = false }' >> "probe-$variant/Cargo.toml"
+            fi
+            cat > "probe-$variant/src/main.rs" <<'RUST'
+          use oauth2::basic::BasicTokenIntrospectionResponse;
+          use serde_json::{json, Value};
+          fn main() {
+              for field in ["exp", "iat", "nbf"] {
+                  let missing = serde_json::from_value::<BasicTokenIntrospectionResponse>(json!({"active":true})).unwrap();
+                  assert!(serde_json::to_value(missing).unwrap().get(field).is_none());
+                  for value in [Value::Null, json!(-62135596800i64), json!(-1), json!(0),
+                      json!(1604073517), json!("1604073517"), json!(1.5), json!(true), json!({})] {
+                      let mut input = json!({"active": true});
+                      input[field] = value.clone();
+                      let result = serde_json::from_value::<BasicTokenIntrospectionResponse>(input);
+                      if value.is_i64() || value.is_null() {
+                          let output = serde_json::to_value(result.unwrap()).unwrap();
+                          if value.is_null() { assert!(output.get(field).is_none()); }
+                          else { assert_eq!(output[field], value); }
+                      } else { assert!(result.is_err()); }
+                      println!("ordinary {field} {value}");
+                  }
+                  let mut seconds = vec![253402214399i64,253402214400,253402300799,253402300800,
+                      -8334601228801,-8334601228800,-8334601228799,8210266876798,8210266876799,8210266876800,
+                      i64::MIN,i64::MAX];
+                  // Deterministic samples both inside and outside the old calendar interval.
+                  let mut state = 17u64;
+                  for _ in 0..512 {
+                      state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                      seconds.push((state % 20_000_000_000_000) as i64 - 10_000_000_000_000);
+                  }
+                  for second in seconds {
+                      let value = json!(second);
+                      let mut input = json!({"active": true});
+                      input[field] = value.clone();
+                      let result = serde_json::from_value::<BasicTokenIntrospectionResponse>(input);
+                      if let Ok(decoded) = result.as_ref() {
+                          assert_eq!(serde_json::to_value(decoded).unwrap()[field], value);
+                      }
+                      println!("boundary {field} {value} {}", result.is_ok());
+                  }
+              }
+          }
+          RUST
+            if [ "$variant" = baseline ]; then
+              python3 - "$RUNNER_TEMP/probe-baseline/src/main.rs" <<'PY'
+          from pathlib import Path
+          import sys
+          p = Path(sys.argv[1])
+          s = p.read_text()
+          p.write_text(s.replace("fn main() {", "fn main() {\n    assert_eq!(chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp(), -8334601228800);\n    assert_eq!(chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp(), 8210266876799);"))
+          PY
+            fi
+            (cd "probe-$variant"; cargo +1.100.0 generate-lockfile; cargo +1.100.0 run --locked --quiet) > "$variant.out"
+            grep "^ordinary " "$variant.out"
+            echo "Total deterministic observations: $(wc -l < "$variant.out")"
+          done
+          diff -u <(grep '^ordinary ' baseline.out) <(grep '^ordinary ' narrow.out)
+          echo "Full boundary differential follows; any difference remains an explicit source-admission finding."
+          diff -u baseline.out narrow.out
+      - name: Qualify and repair device deadline boundary in the disposable release port
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          from pathlib import Path
+          # Test the exact arithmetic used by the published release, not an assumed
+          # calendar approximation. Neither variant performs any HTTP requests.
+          old_helper = """
+          #[cfg(test)]
+          fn probe_original_deadline(now: DateTime<Utc>, dur: Duration) -> Option<DateTime<Utc>> {
+              now.checked_add_signed(chrono::Duration::from_std(dur).ok()?)
+          }
+          """
+          new_helper = """
+          // Keep the original DateTime<Utc> instant and TimeDelta bounds.
+          fn checked_device_deadline(now: Timestamp, dur: Duration) -> Option<Timestamp> {
+              const MIN_SECOND: i64 = -8334601228800;
+              const MAX_SECOND: i64 = 8210266876799;
+              if !(MIN_SECOND..=MAX_SECOND).contains(&now.unix_timestamp()) ||
+                  dur > Duration::from_millis(i64::MAX as u64) {
+                  return None;
+              }
+              // Normalize after checking the instant: the old clock was always UTC.
+              let now = now.to_offset(time::UtcOffset::UTC);
+              let end = now.checked_add(time::Duration::try_from(dur).ok()?)?;
+              (MIN_SECOND..=MAX_SECOND).contains(&end.unix_timestamp()).then_some(end)
+          }
+          """
+          test = """
+          #[cfg(test)]
+          #[test]
+          fn deadline_differential_probe() {
+              let clocks = [-8334601228800i64, -8334601228799, -1, 0, 1, 1604073517,
+                  253402300799, 8210266876798, 8210266876799];
+              let durations = [
+                  Duration::ZERO, Duration::from_nanos(1), Duration::from_nanos(999999999),
+                  Duration::from_secs(1), Duration::new(1, 1), Duration::from_secs(30),
+                  Duration::from_secs(3600), Duration::from_secs(8210266876799),
+                  Duration::from_secs(16644868105599), Duration::from_secs(16644868105600),
+                  Duration::from_millis(i64::MAX as u64),
+                  Duration::from_millis(i64::MAX as u64) + Duration::from_nanos(1),
+                  Duration::from_secs(u64::MAX),
+              ];
+              for second in clocks {
+                  for nano in [0, 1, 999999998, 999999999] {
+                      let now = CLOCK;
+                      for (i, dur) in durations.iter().enumerate() {
+                          let result = CALC(now, *dur).map(|d| OUTPUT);
+                          println!("deadline {second} {nano} {i} {result:?}");
+                      }
+                  }
+              }
+          }
+          """
+          base = Path("oauth2-5.0.0/src/devicecode.rs")
+          orig = base.read_text()
+          assert "checked_add_signed(chrono_timeout)" in orig
+          assert "chrono::Duration::from_std(timeout_dur)" in orig
+          base.write_text(orig + old_helper + test.replace("CLOCK", "DateTime::from_timestamp(second, nano).unwrap()")
+              .replace("CALC", "probe_original_deadline").replace("OUTPUT", "(d.timestamp(), d.timestamp_subsec_nanos())"))
+          candidate = Path("oauth2-narrow/src/devicecode.rs")
+          s = candidate.read_text()
+          # First reproduce the uncorrected candidate's arithmetic independently.
+          old_calc = """
+          #[cfg(test)]
+          fn probe_uncorrected_deadline(now: Timestamp, dur: Duration) -> Option<Timestamp> {
+              now.checked_add(time::Duration::try_from(dur).ok()?)
+          }
+          """
+          candidate_test = test.replace("CLOCK", "Timestamp::from_unix_timestamp(second).unwrap().replace_nanosecond(nano).unwrap()").replace("OUTPUT", "(d.unix_timestamp(), d.nanosecond())")
+          candidate.write_text(s + old_calc + candidate_test.replace("CALC", "probe_uncorrected_deadline"))
+          # Save the exact production-shaped replacement for after reproduction.
+          start = s.index("        let time_timeout = time::Duration::try_from(timeout_dur)")
+          end = s.index("        Ok(timeout_dt)", start)
+          assert "checked_add(time_timeout)" in s[start:end]
+          replacement = '''        if timeout_dur > Duration::from_millis(i64::MAX as u64) {
+                      return Err(RequestTokenError::Other("failed to convert timeout duration".to_string()));
+                  }
+                  let timeout_dt = checked_device_deadline((*self.time_fn)(), timeout_dur)
+                      .ok_or_else(|| RequestTokenError::Other("failed to calculate timeout".to_string()))?;
+
+          '''
+          corrected = s[:start] + replacement + s[end:] + new_helper
+          corrected += candidate_test.replace("CALC", "checked_device_deadline")
+          corrected += """
+          #[cfg(test)]
+          #[test]
+          fn deadline_rejects_out_of_domain_clock_and_normalizes_offset() {
+              for second in [-8334601228801, 8210266876800] {
+                  let now = Timestamp::from_unix_timestamp(second).unwrap();
+                  assert!(checked_device_deadline(now, Duration::ZERO).is_none());
+              }
+              let utc = Timestamp::from_unix_timestamp(0).unwrap();
+              let offset = utc.to_offset(time::UtcOffset::from_hms(5, 30, 0).unwrap());
+              let end = checked_device_deadline(offset, Duration::from_secs(1)).unwrap();
+              assert_eq!(end.unix_timestamp(), 1);
+              assert_eq!(end.offset(), time::UtcOffset::UTC);
+          }
+          """
+          Path("deadline-corrected.rs").write_text(corrected)
+          PY
+          (cd oauth2-5.0.0; cargo +1.100.0 test --lib --no-default-features deadline_differential_probe -- --nocapture) > baseline-deadline.log
+          (cd oauth2-narrow; cargo +1.100.0 test --locked --lib --no-default-features deadline_differential_probe -- --nocapture) > candidate-deadline.log
+          grep '^deadline ' baseline-deadline.log > baseline-deadline.out
+          grep '^deadline ' candidate-deadline.log > candidate-deadline.out
+          test "$(wc -l < baseline-deadline.out)" = 468
+          test "$(wc -l < candidate-deadline.out)" = 468
+          echo 'Uncorrected deadline comparison (diagnostic; differences are expected):'
+          diff -u baseline-deadline.out candidate-deadline.out || test "$?" -eq 1
+          cp deadline-corrected.rs oauth2-narrow/src/devicecode.rs
+          cd oauth2-narrow
+          cargo +1.100.0 test --locked --lib --no-default-features deadline_differential_probe -- --nocapture > ../corrected-deadline.log
+          grep '^deadline ' ../corrected-deadline.log > ../corrected-deadline.out
+          test "$(wc -l < ../corrected-deadline.out)" = 468
+          diff -u ../baseline-deadline.out ../corrected-deadline.out
+          echo 'Corrected deadline comparison matched all 468 observations'
+          cargo +1.100.0 test --locked --lib --no-default-features
+          cargo +1.100.0 test --locked --lib
+          sha256sum Cargo.toml src/devicecode.rs src/introspection.rs
+          echo 'Non-leap-second timestamp arithmetic only: public Rust clock type and leap-second representation remain source-admission considerations.'
+      - name: Qualify browser-target clock feature and compile the port
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/oauth2-narrow"
+          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+          cargo +1.100.0 tree --locked --target wasm32-unknown-unknown --no-default-features -e features -i time | tee "$RUNNER_TEMP/time-wasm-features.txt"
+          grep -F 'time feature "wasm-bindgen"' "$RUNNER_TEMP/time-wasm-features.txt"
+          cargo +1.100.0 check --locked --lib --no-default-features --target wasm32-unknown-unknown
+          cargo +1.100.0 tree --locked --target x86_64-unknown-linux-gnu --no-default-features -e features -i time | tee "$RUNNER_TEMP/time-native-features.txt"
+          if grep -F 'time feature "wasm-bindgen"' "$RUNNER_TEMP/time-native-features.txt"; then exit 1; fi
+          # Compile success and feature selection are not a browser runtime test.
+          echo 'Browser clock feature selected only on wasm; runtime qualification remains separate.'
+      - name: Qualify released-base port in the exact toolkit candidate (diagnostic only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = f4ab770f52a93ff35b8f82166631dc7ce25f2c44
+          cp Cargo.lock "$RUNNER_TEMP/toolkit-original.lock"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = 'oauth2 = { git = "https://github.com/avsaase/oauth2-rs", rev = "e58e7c2d2b889b45e51f844247c3281e7a2f8f86" }'
+          assert s.count(old) == 1
+          candidate = Path(os.environ["RUNNER_TEMP"]) / "oauth2-narrow"
+          assert candidate.is_dir()
+          p.write_text(s.replace(old, 'oauth2 = { path = "' + str(candidate) + '" }'))
+          PY
+          cargo +1.100.0 metadata --format-version 1 --all-features > "$RUNNER_TEMP/toolkit-ported-metadata.json"
+          python3 - <<'PY'
+          import json, os, tomllib
+          from pathlib import Path
+          d = Path(os.environ["RUNNER_TEMP"])
+          a = tomllib.loads((d / "toolkit-original.lock").read_text())
+          b = tomllib.loads(Path("Cargo.lock").read_text())
+          def ids(x):
+              return {(p["name"], p["version"], p.get("source", "path")) for p in x["package"]}
+          print("Removed package identities:", sorted(ids(a)-ids(b)))
+          print("Added package identities:", sorted(ids(b)-ids(a)))
+          assert all(p["name"] != "chrono" for p in b["package"])
+          m = json.loads((d / "toolkit-ported-metadata.json").read_text())
+          oauth = [p for p in m["packages"] if p["name"] == "oauth2"]
+          assert len(oauth) == 1 and oauth[0]["version"] == "5.0.0" and oauth[0]["source"] is None
+          assert Path(oauth[0]["manifest_path"]).parent == d / "oauth2-narrow"
+          t = [n for n in m["resolve"]["nodes"] if n["id"] in {p["id"] for p in m["packages"] if p["name"] == "time" and p["version"] == "0.3.55"}]
+          assert len(t) == 1 and "large-dates" in t[0]["features"]
+          print("Unified time features:", t[0]["features"])
+          print("Chrono-free full integrated lock; exact released-base OAuth2 port selected.")
+          PY
+          git diff --stat
+          git diff -- Cargo.lock
+          cargo +1.100.0 test --locked -p mcp-toolkit-auth --all-features --lib
+          cargo +1.100.0 test --locked -p mcp-toolkit-http --all-features --lib
+          cargo +1.100.0 check --locked -p mcp-toolkit --all-features
+          rustup toolchain install 1.99.0 --profile minimal
+          cargo +1.99.0 check --locked -p mcp-toolkit-auth --all-features
+          echo "Diagnostic only: no source admission, no governance pass, no production pin."
+, 'rust-version = "1.99"', s)
+          assert count == 1
+          p.write_text(s)
           p = Path("src/devicecode.rs")
           s = p.read_text().replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;")
           s = s.replace("Timestamp::now", "Timestamp::now_utc").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
