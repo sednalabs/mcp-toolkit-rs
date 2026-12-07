@@ -53,6 +53,10 @@ MCP Toolkit additionally:
 - Widens timestamp operands to i128 before freshness arithmetic, avoiding
   debug overflow panics and release wrapping for extreme nonce/iat inputs or
   freshness options while preserving branch order and inclusive boundaries.
+- Qualifies the optional EdDSA feature against the Ed25519-dalek 3 dependency
+  line with an explicit Curve25519-dalek 5.1.0 minimum (RUSTSEC-2026-0620).
+  The signature API migration retains the existing verification policy and
+  adds an independent RFC 8032 verification vector; no advisory suppression.
 - Applies Rust formatting. No audit, scanner, or security-policy exceptions are
   supplied by this directory.
 
