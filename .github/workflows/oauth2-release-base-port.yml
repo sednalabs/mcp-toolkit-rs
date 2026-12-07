@@ -12,7 +12,7 @@ jobs:
       - name: Check out exact integrated candidate (read-only)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 996b7c9007caa20dc64888678313d7cb38fd5a46
+          ref: f4ab770f52a93ff35b8f82166631dc7ce25f2c44
           persist-credentials: false
       - name: Apply exact captured three-file patch to checksum-verified release, test and compare
         shell: bash
@@ -276,7 +276,14 @@ jobs:
           s = p.read_text()
           old = 'jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }'
           assert s.count(old) == 1
-          p.write_text(s.replace(old, 'time = { version = "=0.3.55", default-features = false, features = ["std", "large-dates"] }'))
+          s = s.replace(old, 'time = { version = "=0.3.55", default-features = false, features = ["std", "large-dates"] }')
+          target = '[target.\'cfg(target_arch = "wasm32")\'.dependencies]'
+          assert s.count(target) == 1
+          s = s.replace(target, target + '\n' + 'time = { version = "=0.3.55", default-features = false, features = ["wasm-bindgen"] }')
+          # The released base advertised an obsolete 1.71 MSRV. The port requires
+          # the selected time release's actual MSRV; declare it conservatively.
+          assert s.count('rust-version = "1.71"') == 1
+          p.write_text(s.replace('rust-version = "1.71"', 'rust-version = "1.83"'))
           p = Path("src/devicecode.rs")
           s = p.read_text().replace("use jiff::Timestamp;", "use time::OffsetDateTime as Timestamp;")
           s = s.replace("Timestamp::now", "Timestamp::now_utc").replace("Timestamp::from_second", "Timestamp::from_unix_timestamp")
@@ -541,12 +548,25 @@ jobs:
           cargo +1.100.0 test --locked --lib
           sha256sum Cargo.toml src/devicecode.rs src/introspection.rs
           echo 'Non-leap-second timestamp arithmetic only: public Rust clock type and leap-second representation remain source-admission considerations.'
+      - name: Qualify browser-target clock feature and compile the port
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/oauth2-narrow"
+          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+          cargo +1.100.0 tree --locked --target wasm32-unknown-unknown --no-default-features -e features -i time | tee "$RUNNER_TEMP/time-wasm-features.txt"
+          grep -F 'time feature "wasm-bindgen"' "$RUNNER_TEMP/time-wasm-features.txt"
+          cargo +1.100.0 check --locked --lib --no-default-features --target wasm32-unknown-unknown
+          cargo +1.100.0 tree --locked --target x86_64-unknown-linux-gnu --no-default-features -e features -i time | tee "$RUNNER_TEMP/time-native-features.txt"
+          if grep -F 'time feature "wasm-bindgen"' "$RUNNER_TEMP/time-native-features.txt"; then exit 1; fi
+          # Compile success and feature selection are not a browser runtime test.
+          echo 'Browser clock feature selected only on wasm; runtime qualification remains separate.'
       - name: Qualify released-base port in the exact toolkit candidate (diagnostic only)
         shell: bash
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          test "$(git rev-parse HEAD)" = 996b7c9007caa20dc64888678313d7cb38fd5a46
+          test "$(git rev-parse HEAD)" = f4ab770f52a93ff35b8f82166631dc7ce25f2c44
           cp Cargo.lock "$RUNNER_TEMP/toolkit-original.lock"
           python3 - <<'PY'
           from pathlib import Path
