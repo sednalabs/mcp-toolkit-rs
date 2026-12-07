@@ -564,6 +564,89 @@ jobs:
           if grep -F 'time feature "wasm-bindgen"' "$RUNNER_TEMP/time-native-features.txt"; then exit 1; fi
           # Compile success and feature selection are not a browser runtime test.
           echo 'Browser clock feature selected only on wasm; runtime qualification remains separate.'
+      - name: Exercise exact port clock and token timestamp decoding in real Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p browser-port-probe/src browser-port-probe/site
+          cd browser-port-probe
+          cat > Cargo.toml <<'TOML'
+          [package]
+          name = "browser-port-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [lib]
+          crate-type = ["cdylib"]
+          [dependencies]
+          oauth2 = { path = "../oauth2-narrow", default-features = false }
+          time = { version = "=0.3.55", default-features = false }
+          wasm-bindgen = "=0.2.130"
+          serde_json = "1"
+          TOML
+          cat > src/lib.rs <<'RUST'
+          use oauth2::basic::BasicTokenIntrospectionResponse;
+          use wasm_bindgen::prelude::*;
+          #[wasm_bindgen]
+          pub fn probe() -> Result<f64, JsValue> {
+              // This is the actual clock called by the port's default device clock.
+              // The probe does not enable time's browser feature itself.
+              let now = time::OffsetDateTime::now_utc();
+              for second in [-8334601228800_i64, -1, 0, 8210266876799] {
+                  let input = serde_json::json!({"active":true,"exp":second});
+                  let parsed: BasicTokenIntrospectionResponse = serde_json::from_value(input.clone())
+                      .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                  let output = serde_json::to_value(parsed)
+                      .map_err(|e| JsValue::from_str(&e.to_string()))?;
+                  if output["exp"] != input["exp"] {
+                      return Err(JsValue::from_str("timestamp round trip mismatch"));
+                  }
+              }
+              Ok(now.unix_timestamp_nanos() as f64 / 1_000_000.0)
+          }
+          RUST
+          cargo +1.100.0 generate-lockfile
+          python3 - <<'PY'
+          import tomllib
+          packages = tomllib.load(open("Cargo.lock", "rb"))["package"]
+          assert not any(p["name"] == "chrono" for p in packages)
+          assert [p["version"] for p in packages if p["name"] == "wasm-bindgen"] == ["0.2.130"]
+          PY
+          cargo +1.100.0 tree --locked --target wasm32-unknown-unknown -e features -i time | tee feature-tree.txt
+          grep -F 'time feature "wasm-bindgen"' feature-tree.txt
+          cargo +1.100.0 build --locked --target wasm32-unknown-unknown
+          cargo +1.100.0 install wasm-bindgen-cli --version 0.2.130 --locked --root "$RUNNER_TEMP/wasm-tools"
+          "$RUNNER_TEMP/wasm-tools/bin/wasm-bindgen" --target web --out-dir site target/wasm32-unknown-unknown/debug/browser_port_probe.wasm
+          cat > site/index.html <<'HTML'
+          <!doctype html><meta charset="utf-8"><body data-result="pending">
+          <script type="module">
+          import init, { probe } from './browser_port_probe.js';
+          try {
+              await init();
+              const before = Date.now();
+              const observed = probe();
+              const after = Date.now();
+              if (!Number.isFinite(observed) || observed < before - 1000 || observed > after + 1000) {
+                  throw Error('wasm clock outside browser clock interval');
+              }
+              document.body.dataset.result = 'passed';
+              document.body.textContent = 'Browser clock and OAuth2 timestamp round trips passed';
+          } catch (e) {
+              document.body.dataset.result = 'failed';
+              document.body.textContent = String(e);
+          }
+          </script>
+          HTML
+          chrome="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          "$chrome" --version
+          python3 -m http.server 18762 --bind 127.0.0.1 --directory site > "$RUNNER_TEMP/browser-http.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:18762/index.html >/dev/null
+          timeout 90 "$chrome" --headless --disable-gpu --no-first-run --no-default-browser-check --user-data-dir="$RUNNER_TEMP/oauth2-browser-profile" --virtual-time-budget=15000 --dump-dom http://127.0.0.1:18762/index.html > browser-dom.txt
+          cat browser-dom.txt
+          grep -F 'data-result="passed"' browser-dom.txt
+          echo 'Actual headless browser clock and OAuth2 timestamp decoding verified; no live authorization server used.'
       - name: Qualify released-base port in the exact toolkit candidate (diagnostic only)
         shell: bash
         run: |
