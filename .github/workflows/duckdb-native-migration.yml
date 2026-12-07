@@ -1,6 +1,9 @@
 name: DuckDB native migration qualification
 
 on:
+  push:
+    branches:
+      - diagnostic/w19008-prepare-ownership
   pull_request:
     paths:
       - 'experiments/duckdb-native-migration/**'
@@ -44,6 +47,35 @@ jobs:
           PY
           cargo +1.100.0 tree --locked --edges normal,build,dev
           git diff --exit-code -- ../../Cargo.lock
+      - name: Inspect exact registry engine prepared handle ownership
+        working-directory: experiments/duckdb-native-migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tarfile
+          meta = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "duckdb-metadata.json").read_text())
+          package = next(p for p in meta["packages"] if p["name"] == "libduckdb-sys" and p["version"] == "1.10506.1")
+          root = pathlib.Path(package["manifest_path"]).parent
+          sources = [(str(p), p.read_bytes()) for p in root.rglob("prepared-c.cpp")]
+          if not sources:
+              for archive in root.rglob("*.tar.gz"):
+                  with tarfile.open(archive, "r:gz") as tf:
+                      for member in tf.getmembers():
+                          if member.name.endswith("/prepared-c.cpp"):
+                              sources.append((member.name, tf.extractfile(member).read()))
+          assert len(sources) == 1, [name for name, _ in sources]
+          name, data = sources[0]
+          source = data.decode()
+          start = source.index("duckdb_state duckdb_prepare(")
+          end = source.index("const char *duckdb_prepare_error(", start)
+          function = source[start:end]
+          assert function.index("*out_prepared_statement =") < function.index("duckdb_prepare_param_index_to_name_map_internal(wrapper)") < function.index("delete wrapper")
+          assert "cache[kv.second] = kv.first;" in source
+          assert "*out_prepared_statement = nullptr" not in function
+          print("Pinned bundled source", name, "SHA256", hashlib.sha256(data).hexdigest())
+          print(function)
+          PY
       - name: Compile and exercise native candidate
         working-directory: experiments/duckdb-native-migration
         run: cargo +1.100.0 test --locked --all-targets -- --nocapture
