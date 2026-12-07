@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - master
+      - 'diagnostic/w19008-combined-dalek-15549707'
   workflow_dispatch:
 
 permissions:
