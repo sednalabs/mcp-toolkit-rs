@@ -37,6 +37,13 @@ unsafe extern "C" {
     fn sedna_duckdb_prepare_failure_probe(connection: ffi::duckdb_connection) -> std::ffi::c_int;
     fn sedna_duckdb_column_type(vector: ffi::duckdb_vector) -> ffi::duckdb_logical_type;
     fn sedna_duckdb_is_flat(vector: ffi::duckdb_vector) -> std::ffi::c_int;
+    fn sedna_duckdb_format_uuid(
+        vector: ffi::duckdb_vector,
+        row: ffi::idx_t,
+        len: ffi::idx_t,
+        out: *mut std::ffi::c_char,
+        out_len: ffi::idx_t,
+    ) -> std::ffi::c_int;
     fn sedna_duckdb_fetch_chunk(
         result: ffi::duckdb_result,
         chunk: *mut ffi::duckdb_data_chunk,
@@ -734,7 +741,17 @@ unsafe fn read_cell(
                 let member = ffi::duckdb_struct_vector_get_child(v, tag + 1);
                 read_cell(member, row, len, budget, depth + 1)?
             }
-            // Fail closed until UUID, TIME_TZ, BIT, BIGNUM and other
+            ffi::DUCKDB_TYPE_DUCKDB_TYPE_UUID => {
+                // Legacy non-lossless Arrow conversion projects UUID as
+                // canonical text. Charge the exact payload before formatting.
+                let mut out = [0_u8; 36];
+                budget.bytes(out.len())?;
+                if sedna_duckdb_format_uuid(v, row, len, out.as_mut_ptr().cast(), 36) != 1 {
+                    return Err("invalid native UUID");
+                }
+                json!(std::str::from_utf8(&out).map_err(|_| "invalid UUID encoding")?)
+            }
+            // Fail closed until TIME_TZ, BIT, BIGNUM and other
             // special representations have differential fixtures.
             _ => return Err("unsupported native logical type"),
         })
@@ -882,6 +899,54 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn uuid_projection_and_budget() {
+        let mut conn = Connection::open(None).expect("open");
+        let sql = "SELECT '01234567-89ab-cdef-0123-456789abcdef'::UUID AS u";
+        let rows = query(&mut conn, sql);
+        assert_eq!(rows.columns[0].logical_type, "string");
+        assert_eq!(
+            rows.rows,
+            vec![vec![json!("01234567-89ab-cdef-0123-456789abcdef")]]
+        );
+        let nested = query(
+            &mut conn,
+            "SELECT ['00000000-0000-0000-0000-000000000000'::UUID, NULL, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID] AS u",
+        );
+        assert_eq!(
+            nested.rows,
+            vec![vec![json!([
+                "00000000-0000-0000-0000-000000000000",
+                null,
+                "ffffffff-ffff-ffff-ffff-ffffffffffff"
+            ])]]
+        );
+        // One metadata byte and 36 payload bytes.
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: 36,
+                    ..LIMITS
+                }
+            )
+            .is_err());
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: 37,
+                    ..LIMITS
+                }
+            )
+            .is_ok());
+        assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
     }
 
     #[test]
