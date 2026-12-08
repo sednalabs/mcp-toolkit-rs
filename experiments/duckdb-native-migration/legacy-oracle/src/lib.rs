@@ -182,6 +182,18 @@ fn uuid_projection() {
 }
 
 #[test]
+fn time_tz_projection() {
+    compare_in_memory("SELECT '12:34:56.123456+02:30'::TIMETZ AS a, '12:34:56.123456-05:00'::TIMETZ AS b, NULL::TIMETZ AS n");
+    compare_in_memory("SELECT {'t': ['00:00:00.000001+00:00'::TIMETZ, NULL, '23:59:59.999999-05:00'::TIMETZ]} AS nested FROM range(3)");
+}
+
+#[test]
+fn bit_projection() {
+    compare_in_memory("SELECT '10101'::BIT AS b, '0000000011111111'::BIT AS wide, NULL::BIT AS n");
+    compare_in_memory("SELECT {'b': ['10101'::BIT, NULL, '0000000011111111'::BIT]} AS nested FROM range(3)");
+}
+
+#[test]
 fn temporal_projection() {
     compare_in_memory("SELECT DATE '1970-01-02' AS day, TIME '00:00:00.000001' AS tm, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, INTERVAL '1 month 2 days 3 microseconds' AS duration");
 }

@@ -6,6 +6,7 @@
 // directory. The internal header is used only to inspect vector type;
 // no hand-written layout or numeric enum assumptions cross the ABI.
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/types/datetime.hpp"
 #include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include <cstddef>
@@ -88,6 +89,30 @@ extern "C" int sedna_duckdb_is_flat(duckdb_vector vector) noexcept {
     return catch_or([&] {
         auto v = reinterpret_cast<duckdb::Vector *>(vector);
         return v->GetVectorType() == duckdb::VectorType::FLAT_VECTOR ? 1 : 0;
+    }, 0);
+}
+
+// Match ArrowTimeTzConverter in the pinned engine, which exports local
+// wall-clock microseconds and intentionally discards the timezone offset.
+extern "C" int sedna_duckdb_time_tz_micros(duckdb_vector vector, idx_t row, idx_t len,
+                                          int64_t *out) noexcept {
+    if (!vector || !out || row >= len ||
+        row > static_cast<idx_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                  sizeof(duckdb::dtime_tz_t)) {
+        return 0;
+    }
+    return catch_or([&] {
+        auto v = reinterpret_cast<const duckdb::Vector *>(vector);
+        if (v->GetVectorType() != duckdb::VectorType::FLAT_VECTOR ||
+            v->GetType().id() != duckdb::LogicalTypeId::TIME_TZ ||
+            v->GetType().InternalType() != duckdb::PhysicalType::INT64 ||
+            !duckdb::FlatVector::Validity(*v).RowIsValid(row)) {
+            return 0;
+        }
+        auto data = duckdb::FlatVector::GetData<duckdb::dtime_tz_t>(*v);
+        if (!data) return 0;
+        *out = data[row].time().micros;
+        return 1;
     }, 0);
 }
 

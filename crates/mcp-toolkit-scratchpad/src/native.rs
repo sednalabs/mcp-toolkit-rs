@@ -37,6 +37,12 @@ unsafe extern "C" {
     fn sedna_duckdb_prepare_failure_probe(connection: ffi::duckdb_connection) -> std::ffi::c_int;
     fn sedna_duckdb_column_type(vector: ffi::duckdb_vector) -> ffi::duckdb_logical_type;
     fn sedna_duckdb_is_flat(vector: ffi::duckdb_vector) -> std::ffi::c_int;
+    fn sedna_duckdb_time_tz_micros(
+        vector: ffi::duckdb_vector,
+        row: ffi::idx_t,
+        len: ffi::idx_t,
+        out: *mut i64,
+    ) -> std::ffi::c_int;
     fn sedna_duckdb_format_uuid(
         vector: ffi::duckdb_vector,
         row: ffi::idx_t,
@@ -484,7 +490,8 @@ impl NativeString {
 
 use ffi::{
     DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_BIGINT as BIGINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB, DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN,
+    DUCKDB_TYPE_DUCKDB_TYPE_BIT as BIT, DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB,
+    DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN,
     DUCKDB_TYPE_DUCKDB_TYPE_DATE as DATE, DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL as DECIMAL,
     DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE as DOUBLE, DUCKDB_TYPE_DUCKDB_TYPE_ENUM as ENUM,
     DUCKDB_TYPE_DUCKDB_TYPE_FLOAT as FLOAT, DUCKDB_TYPE_DUCKDB_TYPE_HUGEINT as HUGEINT,
@@ -497,7 +504,8 @@ use ffi::{
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_NS as TIMESTAMP_NS,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_S as TIMESTAMP_S,
     DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ as TIMESTAMP_TZ,
-    DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS, DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
+    DUCKDB_TYPE_DUCKDB_TYPE_TIME_NS as TIME_NS, DUCKDB_TYPE_DUCKDB_TYPE_TIME_TZ as TIME_TZ,
+    DUCKDB_TYPE_DUCKDB_TYPE_TINYINT as TINYINT,
     DUCKDB_TYPE_DUCKDB_TYPE_UBIGINT as UBIGINT, DUCKDB_TYPE_DUCKDB_TYPE_UHUGEINT as UHUGEINT,
     DUCKDB_TYPE_DUCKDB_TYPE_UINTEGER as UINTEGER, DUCKDB_TYPE_DUCKDB_TYPE_UNION as UNION,
     DUCKDB_TYPE_DUCKDB_TYPE_USMALLINT as USMALLINT, DUCKDB_TYPE_DUCKDB_TYPE_UTINYINT as UTINYINT,
@@ -513,8 +521,8 @@ fn type_label(ty: ffi::duckdb_type) -> &'static str {
         FLOAT | DOUBLE | DECIMAL | HUGEINT | UHUGEINT => "number",
         DATE => "date",
         TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
-        TIME | TIME_NS => "time",
-        BLOB => "blob",
+        TIME | TIME_NS | TIME_TZ => "time",
+        BLOB | BIT => "blob",
         LIST | ARRAY | STRUCT | MAP | ENUM | UNION => "json",
         _ => "string",
     }
@@ -625,6 +633,15 @@ unsafe fn read_cell(
             DATE => json!(scalar::<ffi::duckdb_date>(v, row)?.days),
             TIME => json!(scalar::<ffi::duckdb_time>(v, row)?.micros),
             TIME_NS => json!(scalar::<ffi::duckdb_time_ns>(v, row)?.nanos),
+            TIME_TZ => {
+                // Match the legacy non-lossless Arrow Time64 projection:
+                // local wall-clock microseconds, not a UTC-adjusted value.
+                let mut micros = 0_i64;
+                if sedna_duckdb_time_tz_micros(v, row, len, &mut micros) != 1 {
+                    return Err("invalid native time with time zone");
+                }
+                json!(micros)
+            }
             TIMESTAMP | TIMESTAMP_TZ => json!(scalar::<ffi::duckdb_timestamp>(v, row)?.micros),
             TIMESTAMP_S => json!(scalar::<ffi::duckdb_timestamp_s>(v, row)?.seconds),
             TIMESTAMP_MS => json!(scalar::<ffi::duckdb_timestamp_ms>(v, row)?.millis),
@@ -634,11 +651,12 @@ unsafe fn read_cell(
                 json!({"months":raw.months,"days":raw.days,
                     "nanos":raw.micros.checked_mul(1000).ok_or("interval overflow")?})
             }
-            VARCHAR | BLOB => {
+            // Legacy non-lossless Arrow BIT exports its raw binary bytes.
+            VARCHAR | BLOB | BIT => {
                 let mut raw = scalar::<ffi::duckdb_string_t>(v, row)?;
                 let n = ffi::duckdb_string_t_length(raw) as usize;
                 let p = ffi::duckdb_string_t_data(&mut raw);
-                let cost = if kind == BLOB {
+                let cost = if matches!(kind, BLOB | BIT) {
                     n.checked_mul(2)
                         .and_then(|n| n.checked_add(2))
                         .ok_or("blob overflow")?
@@ -654,7 +672,7 @@ unsafe fn read_cell(
                     }
                     std::slice::from_raw_parts(p.cast::<u8>(), n)
                 };
-                if kind == BLOB {
+                if matches!(kind, BLOB | BIT) {
                     const HEX: &[u8] = b"0123456789abcdef";
                     let mut out = String::with_capacity(cost);
                     out.push_str("0x");
@@ -751,7 +769,7 @@ unsafe fn read_cell(
                 }
                 json!(std::str::from_utf8(&out).map_err(|_| "invalid UUID encoding")?)
             }
-            // Fail closed until TIME_TZ, BIT, BIGNUM and other
+            // Fail closed until BIGNUM and other
             // special representations have differential fixtures.
             _ => return Err("unsupported native logical type"),
         })
@@ -942,6 +960,53 @@ mod tests {
                 &[],
                 Limits {
                     bytes: 37,
+                    ..LIMITS
+                }
+            )
+            .is_ok());
+        assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+
+    #[test]
+    fn time_tz_and_bit_projection() {
+        let mut conn = Connection::open(None).expect("open");
+        let times = query(
+            &mut conn,
+            "SELECT '12:34:56.123456+02:30'::TIMETZ AS a, '12:34:56.123456-05:00'::TIMETZ AS b, NULL::TIMETZ AS n",
+        );
+        assert_eq!(times.columns[0].logical_type, "time");
+        assert_eq!(times.columns[1].logical_type, "time");
+        assert_eq!(
+            times.rows,
+            vec![vec![json!(45_296_123_456_i64), json!(45_296_123_456_i64), Value::Null]]
+        );
+        let sql = "SELECT '10101'::BIT AS b";
+        let bits = query(&mut conn, sql);
+        assert_eq!(bits.columns[0].logical_type, "blob");
+        let value = bits.rows[0][0].clone();
+        let encoded = value.as_str().expect("hex projection");
+        assert!(encoded.starts_with("0x"));
+        let nested = query(&mut conn, "SELECT ['10101'::BIT, NULL] AS b");
+        assert_eq!(nested.rows, vec![vec![json!([value.clone(), null])]]);
+        // One metadata byte plus the complete hex payload.
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: encoded.len(),
+                    ..LIMITS
+                }
+            )
+            .is_err());
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: encoded.len() + 1,
                     ..LIMITS
                 }
             )
