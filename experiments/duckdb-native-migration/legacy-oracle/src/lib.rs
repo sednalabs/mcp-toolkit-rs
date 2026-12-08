@@ -176,6 +176,12 @@ fn scalar_projection() {
 }
 
 #[test]
+fn uuid_projection() {
+    compare_in_memory("SELECT '01234567-89AB-CDEF-0123-456789ABCDEF'::UUID AS u, NULL::UUID AS n, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID AS max_u");
+    compare_in_memory("SELECT {'u': ['00000000-0000-0000-0000-000000000000'::UUID, NULL, 'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID]} AS nested FROM range(3)");
+}
+
+#[test]
 fn temporal_projection() {
     compare_in_memory("SELECT DATE '1970-01-02' AS day, TIME '00:00:00.000001' AS tm, TIMESTAMP '1970-01-01 00:00:00.000001' AS ts, INTERVAL '1 month 2 days 3 microseconds' AS duration");
 }
