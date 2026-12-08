@@ -6,7 +6,10 @@
 // directory. The internal header is used only to inspect vector type;
 // no hand-written layout or numeric enum assumptions cross the ABI.
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <new>
 
@@ -85,6 +88,32 @@ extern "C" int sedna_duckdb_is_flat(duckdb_vector vector) noexcept {
     return catch_or([&] {
         auto v = reinterpret_cast<duckdb::Vector *>(vector);
         return v->GetVectorType() == duckdb::VectorType::FLAT_VECTOR ? 1 : 0;
+    }, 0);
+}
+
+// UUID has INT128 physical storage in the pinned engine. Use its typed
+// accessor and canonical formatter, rather than duplicating UUID bit order.
+// The Rust caller holds the chunk and supplies its checked child length.
+extern "C" int sedna_duckdb_format_uuid(duckdb_vector vector, idx_t row, idx_t len,
+                                        char *out, idx_t out_len) noexcept {
+    static_assert(duckdb::BaseUUID::STRING_SIZE == 36, "unexpected UUID length");
+    if (!vector || !out || out_len != duckdb::BaseUUID::STRING_SIZE || row >= len ||
+        row > static_cast<idx_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                  sizeof(duckdb::hugeint_t)) {
+        return 0;
+    }
+    return catch_or([&] {
+        auto v = reinterpret_cast<const duckdb::Vector *>(vector);
+        if (v->GetVectorType() != duckdb::VectorType::FLAT_VECTOR ||
+            v->GetType().id() != duckdb::LogicalTypeId::UUID ||
+            v->GetType().InternalType() != duckdb::PhysicalType::INT128 ||
+            !duckdb::FlatVector::Validity(*v).RowIsValid(row)) {
+            return 0;
+        }
+        auto data = duckdb::FlatVector::GetData<duckdb::hugeint_t>(*v);
+        if (!data) return 0;
+        duckdb::BaseUUID::ToString(data[row], out);
+        return 1;
     }, 0);
 }
 
