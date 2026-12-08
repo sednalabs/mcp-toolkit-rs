@@ -490,7 +490,8 @@ impl NativeString {
 
 use ffi::{
     DUCKDB_TYPE_DUCKDB_TYPE_ARRAY as ARRAY, DUCKDB_TYPE_DUCKDB_TYPE_BIGINT as BIGINT,
-    DUCKDB_TYPE_DUCKDB_TYPE_BIT as BIT, DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB,
+    DUCKDB_TYPE_DUCKDB_TYPE_BIGNUM as BIGNUM, DUCKDB_TYPE_DUCKDB_TYPE_BIT as BIT,
+    DUCKDB_TYPE_DUCKDB_TYPE_BLOB as BLOB,
     DUCKDB_TYPE_DUCKDB_TYPE_BOOLEAN as BOOLEAN, DUCKDB_TYPE_DUCKDB_TYPE_DATE as DATE,
     DUCKDB_TYPE_DUCKDB_TYPE_DECIMAL as DECIMAL, DUCKDB_TYPE_DUCKDB_TYPE_DOUBLE as DOUBLE,
     DUCKDB_TYPE_DUCKDB_TYPE_ENUM as ENUM, DUCKDB_TYPE_DUCKDB_TYPE_FLOAT as FLOAT,
@@ -520,7 +521,7 @@ fn type_label(ty: ffi::duckdb_type) -> &'static str {
         DATE => "date",
         TIMESTAMP | TIMESTAMP_MS | TIMESTAMP_NS | TIMESTAMP_S | TIMESTAMP_TZ => "datetime",
         TIME | TIME_NS | TIME_TZ => "time",
-        BLOB | BIT => "blob",
+        BLOB | BIT | BIGNUM => "blob",
         LIST | ARRAY | STRUCT | MAP | ENUM | UNION => "json",
         _ => "string",
     }
@@ -649,12 +650,12 @@ unsafe fn read_cell(
                 json!({"months":raw.months,"days":raw.days,
                     "nanos":raw.micros.checked_mul(1000).ok_or("interval overflow")?})
             }
-            // Legacy non-lossless Arrow BIT exports its raw binary bytes.
-            VARCHAR | BLOB | BIT => {
+            // Legacy Arrow BIT and BIGNUM export their raw binary bytes.
+            VARCHAR | BLOB | BIT | BIGNUM => {
                 let mut raw = scalar::<ffi::duckdb_string_t>(v, row)?;
                 let n = ffi::duckdb_string_t_length(raw) as usize;
                 let p = ffi::duckdb_string_t_data(&mut raw);
-                let cost = if matches!(kind, BLOB | BIT) {
+                let cost = if matches!(kind, BLOB | BIT | BIGNUM) {
                     n.checked_mul(2)
                         .and_then(|n| n.checked_add(2))
                         .ok_or("blob overflow")?
@@ -670,7 +671,7 @@ unsafe fn read_cell(
                     }
                     std::slice::from_raw_parts(p.cast::<u8>(), n)
                 };
-                if matches!(kind, BLOB | BIT) {
+                if matches!(kind, BLOB | BIT | BIGNUM) {
                     const HEX: &[u8] = b"0123456789abcdef";
                     let mut out = String::with_capacity(cost);
                     out.push_str("0x");
@@ -767,8 +768,7 @@ unsafe fn read_cell(
                 }
                 json!(std::str::from_utf8(&out).map_err(|_| "invalid UUID encoding")?)
             }
-            // Fail closed until BIGNUM and other
-            // special representations have differential fixtures.
+            // Fail closed for other unqualified special representations.
             _ => return Err("unsupported native logical type"),
         })
     }
@@ -991,6 +991,45 @@ mod tests {
         let nested = query(&mut conn, "SELECT ['10101'::BIT, NULL] AS b");
         assert_eq!(nested.rows, vec![vec![json!([value.clone(), null])]]);
         // One metadata byte plus the complete hex payload.
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: encoded.len(),
+                    ..LIMITS
+                }
+            )
+            .is_err());
+        assert!(conn
+            .prepare(sql)
+            .expect("prepare")
+            .query(
+                &[],
+                Limits {
+                    bytes: encoded.len() + 1,
+                    ..LIMITS
+                }
+            )
+            .is_ok());
+        assert_eq!(query(&mut conn, "SELECT 42").rows, vec![vec![json!(42)]]);
+    }
+
+    #[test]
+    fn bignum_projection_and_budget() {
+        let mut conn = Connection::open(None).expect("open");
+        let sql = "SELECT '12345678901234567890123456789012345678901234567890'::BIGNUM AS b";
+        let result = query(&mut conn, sql);
+        assert_eq!(result.columns[0].logical_type, "blob");
+        let value = result.rows[0][0].clone();
+        let encoded = value.as_str().expect("hex projection");
+        assert!(encoded.starts_with("0x"));
+        let nested = query(
+            &mut conn,
+            "SELECT ['12345678901234567890123456789012345678901234567890'::BIGNUM, NULL] AS b",
+        );
+        assert_eq!(nested.rows, vec![vec![json!([value.clone(), null])]]);
         assert!(conn
             .prepare(sql)
             .expect("prepare")
