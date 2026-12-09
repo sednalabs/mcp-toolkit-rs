@@ -32,7 +32,7 @@ use std::fmt::{Display, Formatter};
 
 use serde_json::{json, Map, Value};
 
-use crate::guarded_action::GuardedActionPosture;
+use crate::guarded_action::{GuardedActionOperationClass, GuardedActionPosture};
 use crate::openai_tool_search::OpenAiDeferredLoadingMetadata;
 
 /// Standard profile key for generated read-only tool surfaces.
@@ -2180,6 +2180,20 @@ impl ToolCatalog {
     }
 }
 
+/// Select a capability class from the registered tool inventory.
+///
+/// A posture is additional metadata, not an authorization grant. A tool with
+/// posture may also appear in either the read-only or mutation class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCapabilitySelector {
+    /// Capabilities marked read-only by their canonical metadata.
+    ReadOnly,
+    /// Capabilities not conservatively read-only, including stateful previews.
+    Mutating,
+    /// Capabilities carrying the exact operation class in declared posture.
+    Posture(GuardedActionOperationClass),
+}
+
 /// Inventory of registered tool capabilities.
 #[derive(Debug, Clone, Default)]
 pub struct ToolInventory {
@@ -2247,6 +2261,59 @@ impl ToolInventory {
         let mut entries = self.entries.values().collect::<Vec<_>>();
         entries.sort_by(|left, right| left.name.cmp(&right.name));
         entries
+    }
+
+    /// Select registered capabilities in stable canonical name order.
+    ///
+    /// Apply the existing inventory policy for the requested operation before
+    /// selecting metadata. A declared posture can narrow, but never expand,
+    /// the registered read-only flag. Unknown tools are not enumerated, even when the
+    /// policy permits unknown names for compatibility.
+    ///
+    /// # Security
+    /// This is an inventory query, not authentication or permission to invoke
+    /// a tool. Continue to apply the actual dispatch policy at call time.
+    ///
+    /// ```
+    /// use mcp_toolkit_core::tool_inventory::{
+    ///     ToolCapability, ToolCapabilitySelector, ToolInventory, ToolInventoryPolicy, ToolOperation,
+    /// };
+    /// let inventory = ToolInventory::from_capabilities([
+    ///     ToolCapability::new("read.tool").with_read_only(true),
+    ///     ToolCapability::new("write.tool").with_read_only(false),
+    /// ])?;
+    /// let selected = inventory.select_capabilities(
+    ///     ToolCapabilitySelector::ReadOnly, ToolOperation::List, &ToolInventoryPolicy::strict(),
+    /// );
+    /// assert_eq!(selected.iter().map(|tool| tool.name()).collect::<Vec<_>>(), ["read.tool"]);
+    /// # Ok::<(), mcp_toolkit_core::tool_inventory::ToolInventoryError>(())
+    /// ```
+    pub fn select_capabilities(
+        &self,
+        selector: ToolCapabilitySelector,
+        operation: ToolOperation,
+        policy: &ToolInventoryPolicy,
+    ) -> Vec<&ToolCapability> {
+        self.capabilities()
+            .into_iter()
+            .filter(|cap| policy.allows_capability(cap, operation))
+            .filter(|cap| {
+                let read_only = cap.read_only()
+                    && cap
+                        .risk_posture()
+                        .is_none_or(|posture| posture.is_read_only());
+                if policy.read_only_only && !read_only {
+                    return false;
+                }
+                match selector {
+                    ToolCapabilitySelector::ReadOnly => read_only,
+                    ToolCapabilitySelector::Mutating => !read_only,
+                    ToolCapabilitySelector::Posture(class) => cap
+                        .risk_posture()
+                        .is_some_and(|posture| posture.operation_class == class),
+                }
+            })
+            .collect()
     }
 
     /// Check whether a tool is allowed for an operation under a policy.
@@ -3566,7 +3633,10 @@ mod tests {
         RANKED_SEARCH_MAX_KEYWORD_CHARS, RANKED_SEARCH_MAX_QUERY_CHARS,
         RANKED_SEARCH_MAX_QUERY_TERMS, READ_ONLY_PROFILE_KEY,
     };
-    use super::{ToolDiscoveryMetadata, ToolSearchFilter, ToolSearchResponse, ToolSearchResult};
+    use super::{
+        ToolCapabilitySelector, ToolDiscoveryMetadata, ToolSearchFilter, ToolSearchResponse,
+        ToolSearchResult,
+    };
     use crate::guarded_action::{GuardedActionOperationClass, GuardedActionPosture};
     use serde_json::{json, Value};
 
@@ -3598,6 +3668,126 @@ mod tests {
             ToolCapability::new("alpha.tool"),
         ]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn canonical_selectors_preserve_inventory_and_effective_policy() {
+        let inventory = ToolInventory::from_capabilities([
+            ToolCapability::new("stateful.preview")
+                .with_group("safe")
+                .with_risk_posture(GuardedActionPosture::preview()),
+            ToolCapability::new("read.proof")
+                .with_group("safe")
+                .with_risk_posture(GuardedActionPosture::no_mutation_proof()),
+            ToolCapability::new("write.gated")
+                .with_group("safe")
+                .with_feature_flag("feature")
+                .with_risk_posture(GuardedActionPosture::guarded_apply()),
+            ToolCapability::new("unknown.group").with_read_only(true),
+            ToolCapability::new("write.hidden")
+                .with_group("safe")
+                .with_read_only(false)
+                .with_exposure(ToolExposure::CallOnly),
+        ])
+        .expect("inventory");
+        let names = |selector, op, policy: &ToolInventoryPolicy| {
+            inventory
+                .select_capabilities(selector, op, policy)
+                .into_iter()
+                .map(ToolCapability::name)
+                .collect::<Vec<_>>()
+        };
+        let restricted = ToolInventoryPolicy::permissive().with_allowed_groups(["safe"]);
+        assert_eq!(
+            names(
+                ToolCapabilitySelector::ReadOnly,
+                ToolOperation::List,
+                &restricted
+            ),
+            ["read.proof"]
+        );
+        assert_eq!(
+            names(
+                ToolCapabilitySelector::Mutating,
+                ToolOperation::List,
+                &restricted
+            ),
+            ["stateful.preview"]
+        );
+        assert_eq!(
+            names(
+                ToolCapabilitySelector::Posture(GuardedActionOperationClass::Preview),
+                ToolOperation::List,
+                &restricted,
+            ),
+            ["stateful.preview"]
+        );
+        let enabled = restricted.clone().with_feature_flags(["feature"]);
+        assert_eq!(
+            names(
+                ToolCapabilitySelector::Mutating,
+                ToolOperation::Call,
+                &enabled
+            ),
+            ["stateful.preview", "write.gated", "write.hidden"]
+        );
+        assert_eq!(
+            names(
+                ToolCapabilitySelector::Posture(GuardedActionOperationClass::GuardedApply),
+                ToolOperation::Call,
+                &enabled,
+            ),
+            ["write.gated"]
+        );
+        assert!(names(
+            ToolCapabilitySelector::Posture(GuardedActionOperationClass::GuardedApply),
+            ToolOperation::Call,
+            &enabled.clone().with_read_only_only(true),
+        )
+        .is_empty());
+        let listed = inventory.select_capabilities(
+            ToolCapabilitySelector::ReadOnly,
+            ToolOperation::List,
+            &ToolInventoryPolicy::strict_read_only(),
+        );
+        assert!(std::ptr::eq(
+            listed[0],
+            inventory.capability("read.proof").expect("same entry")
+        ));
+    }
+
+    #[test]
+    fn conflicting_read_only_flag_cannot_promote_stateful_posture() {
+        let inventory =
+            ToolInventory::from_capabilities([ToolCapability::new("conflicted.preview")
+                .with_risk_posture(GuardedActionPosture::preview())
+                .with_read_only(true)])
+            .expect("inventory");
+        let readonly = ToolInventoryPolicy::strict_read_only();
+        assert!(inventory
+            .select_capabilities(
+                ToolCapabilitySelector::ReadOnly,
+                ToolOperation::List,
+                &readonly
+            )
+            .is_empty());
+        assert!(inventory
+            .select_capabilities(
+                ToolCapabilitySelector::Posture(GuardedActionOperationClass::Preview),
+                ToolOperation::List,
+                &readonly,
+            )
+            .is_empty());
+        assert_eq!(
+            inventory
+                .select_capabilities(
+                    ToolCapabilitySelector::Mutating,
+                    ToolOperation::List,
+                    &ToolInventoryPolicy::strict(),
+                )
+                .len(),
+            1
+        );
     }
 
     #[test]
