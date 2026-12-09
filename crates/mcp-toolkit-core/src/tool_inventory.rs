@@ -2337,7 +2337,9 @@ impl ToolInventory {
             return false;
         }
         let read_only = cap.read_only()
-            && cap.risk_posture().is_none_or(|posture| posture.is_read_only());
+            && cap
+                .risk_posture()
+                .is_none_or(|posture| posture.is_read_only());
         if policy.read_only_only && !read_only {
             return false;
         }
@@ -2366,8 +2368,10 @@ impl ToolInventory {
             return Err(ToolSubsetError::TooManyEntries);
         }
         for (i, name) in names.iter().enumerate() {
-            if name.is_empty() || name.len() > TOOL_SUBSET_MAX_NAME_BYTES
-                || *name != name.trim() || name.chars().any(char::is_control)
+            if name.is_empty()
+                || name.len() > TOOL_SUBSET_MAX_NAME_BYTES
+                || *name != name.trim()
+                || name.chars().any(char::is_control)
             {
                 return Err(ToolSubsetError::InvalidName(i));
             }
@@ -2377,17 +2381,24 @@ impl ToolInventory {
         if let Some(duplicate) = ordered.windows(2).find(|pair| pair[0] == pair[1]) {
             return Err(ToolSubsetError::DuplicateName(duplicate[0].to_owned()));
         }
-        let mismatches: Vec<_> = ordered.into_iter().filter_map(|name| {
-            let mismatch = match self.entries.get(name) {
-                None => ToolSubsetMismatch::Unknown,
-                Some(cap) if !Self::matches_selection(cap, selector, operation, policy) => {
-                    ToolSubsetMismatch::OutsideSelection
-                }
-                Some(_) => return None,
-            };
-            Some((name.to_owned(), mismatch))
-        }).collect();
-        if mismatches.is_empty() { Ok(()) } else { Err(ToolSubsetError::Mismatches(mismatches)) }
+        let mismatches: Vec<_> = ordered
+            .into_iter()
+            .filter_map(|name| {
+                let mismatch = match self.entries.get(name) {
+                    None => ToolSubsetMismatch::Unknown,
+                    Some(cap) if !Self::matches_selection(cap, selector, operation, policy) => {
+                        ToolSubsetMismatch::OutsideSelection
+                    }
+                    Some(_) => return None,
+                };
+                Some((name.to_owned(), mismatch))
+            })
+            .collect();
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(ToolSubsetError::Mismatches(mismatches))
+        }
     }
 
     /// Check whether a tool is allowed for an operation under a policy.
@@ -6654,7 +6665,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod bounded_subset_tests {
     use super::*;
@@ -6664,23 +6674,47 @@ mod bounded_subset_tests {
         let inv = ToolInventory::from_capabilities([
             ToolCapability::new("read.new").with_read_only(true),
             ToolCapability::new("write.tool").with_read_only(false),
-        ]).unwrap();
+        ])
+        .unwrap();
         let policy = ToolInventoryPolicy::strict();
-        let validate = |names: &[&str]| inv.validate_capability_subset(
-            names, ToolCapabilitySelector::ReadOnly, ToolOperation::Call, &policy,
-        );
+        let validate = |names: &[&str]| {
+            inv.validate_capability_subset(
+                names,
+                ToolCapabilitySelector::ReadOnly,
+                ToolOperation::Call,
+                &policy,
+            )
+        };
         assert_eq!(validate(&[]), Ok(()));
         assert_eq!(validate(&["read.new"]), Ok(()));
         let expected = Err(ToolSubsetError::Mismatches(vec![
             ("read.old".to_owned(), ToolSubsetMismatch::Unknown),
-            ("write.tool".to_owned(), ToolSubsetMismatch::OutsideSelection),
+            (
+                "write.tool".to_owned(),
+                ToolSubsetMismatch::OutsideSelection,
+            ),
         ]));
         assert_eq!(validate(&["write.tool", "read.old", "read.new"]), expected);
         assert_eq!(validate(&["read.old", "read.new", "write.tool"]), expected);
-        assert_eq!(validate(&["read.new", "read.new"]), Err(ToolSubsetError::DuplicateName("read.new".into())));
-        for bad in ["", " read.new", "read.new ", "read.\nnew", &"\u{00e9}".repeat(129)] {
-            assert_eq!(validate(&["read.new", bad]), Err(ToolSubsetError::InvalidName(1)));
+        assert_eq!(
+            validate(&["read.new", "read.new"]),
+            Err(ToolSubsetError::DuplicateName("read.new".into()))
+        );
+        for bad in [
+            "",
+            " read.new",
+            "read.new ",
+            "read.\nnew",
+            &"\u{00e9}".repeat(129),
+        ] {
+            assert_eq!(
+                validate(&["read.new", bad]),
+                Err(ToolSubsetError::InvalidName(1))
+            );
         }
-        assert_eq!(validate(&["read.new"; TOOL_SUBSET_MAX_ENTRIES+1]), Err(ToolSubsetError::TooManyEntries));
+        assert_eq!(
+            validate(&["read.new"; TOOL_SUBSET_MAX_ENTRIES + 1]),
+            Err(ToolSubsetError::TooManyEntries)
+        );
     }
 }
