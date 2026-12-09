@@ -271,12 +271,11 @@ impl Authenticator {
     /// * **Kid Re-fetch**: Refreshes JWKS for unknown `kid` values after a short cooldown,
     ///   preserving key-rotation resilience without unbounded provider traffic.
     pub(crate) async fn decode_with_jwks(&self, token: &str) -> Result<Value, AuthError> {
-        let jwks_cache = self
-            .jwks_cache
-            .as_ref()
-            .ok_or_else(|| AuthError::ConfigError("JWKS client not configured.".to_string()))?;
-
-        let mut jwks = jwks_cache.get().await?;
+        let mut jwks = match (&self.preheld_jwks, &self.jwks_cache) {
+            (Some(source), None) => source.current_keys()?,
+            (None, Some(cache)) => cache.get().await?,
+            _ => return Err(AuthError::ConfigError("JWKS source not configured uniquely.".into())),
+        };
 
         let header = decode_header(token).map_err(auth_error_from_jwt)?;
         let kid = header
@@ -288,7 +287,9 @@ impl Authenticator {
             .iter()
             .any(|key| key.common.key_id.as_deref() == Some(kid.as_str()))
         {
-            jwks = jwks_cache.refresh_on_kid_miss().await?;
+            if let (None, Some(cache)) = (&self.preheld_jwks, &self.jwks_cache) {
+                jwks = cache.refresh_on_kid_miss().await?;
+            }
         }
 
         let jwk = jwks
@@ -325,9 +326,13 @@ impl Authenticator {
         validation.leeway = self.config.clock_skew_s as u64;
         validation.validate_nbf = true;
 
-        decode::<Value>(token, &decoding_key, &validation)
+        let claims = decode::<Value>(token, &decoding_key, &validation)
             .map(|data| data.claims)
-            .map_err(auth_error_from_jwt)
+            .map_err(auth_error_from_jwt)?;
+        if let Some(source) = &self.preheld_jwks {
+            source.ensure_current()?;
+        }
+        Ok(claims)
     }
 }
 
@@ -678,6 +683,85 @@ mod tests {
             }
             other => panic!("expected a JWKS provider dependency error, got {other:?}"),
         }
+    }
+
+
+    #[tokio::test]
+    async fn preheld_jwks_stock_authentication_has_no_network_fallback() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        use jsonwebtoken::{encode, EncodingKey, Header};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::{net::TcpListener, sync::Arc, time::{SystemTime, UNIX_EPOCH}};
+        use crate::{AuthConfig, AuthMode, Authenticator, PreheldJwks};
+
+        // A loopback trap detects any ordinary JWKS HTTP fallback. The key
+        // material and signer already belong to this module's synthetic fixture.
+        let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+        trap.set_nonblocking(true).unwrap();
+        let issuer = format!("https://{}/realms/fixture", trap.local_addr().unwrap());
+        let jwks_url = format!("{issuer}/protocol/openid-connect/certs");
+        let audience = "https://fixture.example/mcp";
+        let keyset = serde_json::to_vec(&json!({"keys":[{
+            "kid":"fixture","kty":"RSA","use":"sig","alg":"RS256","e":"AQAB",
+            "n":"24sqikj7SunYCb8QIDeo_a3WzLzUBzMpXQpgcIdB4S8MK77dfUnvVjysbbpwJ7-1rMf3tATt3OlUrEKrktPyNpV8zu7GpAl2SCLCZ8arucVt1nzBv7zbluz2xNOCN3flQyQno0ZnLiVYC_yNiqFL72tG0b3aK8HYmjYOak0-Uui_d5lRczyxN85qz0lpsJspdw6SiuymYoFnzJbg5pOJxv60oIRgaiXX2q4ASXG3MfOd-OUnvGum4NR45PuzaBtSUUo8KL8oe1fCH0qTumSvFE2tDmRK1M1GNQWJfVjvniMy2sAPkXaRN4EiRFpOG_AhiNB5johBm95ellvloCUSEw"
+        }]})).unwrap();
+        let sha: [u8; 32] = Sha256::digest(&keyset).into();
+        let source = Arc::new(PreheldJwks::from_verified_publication(
+            &issuer, audience, &jwks_url, "noosphere", &keyset, sha, Instant::now(),
+        ).unwrap());
+        let config = || AuthConfig { mode:AuthMode::Jwks, strict_oauth:true,
+            issuer:Some(issuer.clone()), audience:Some(audience.into()), jwks_url:Some(jwks_url.clone()),
+            required_scopes:vec!["noosphere".into()], actor_claim:"sub".into(), clock_skew_s:0.0,
+            ..AuthConfig::default() };
+        let mut bad_config = config();
+        bad_config.audience = Some("https://foreign.example/mcp".into());
+        assert!(Authenticator::new_with_preheld_jwks(bad_config, source.clone()).is_err());
+        let mut bad_config = config();
+        bad_config.introspection_url = Some("https://foreign.example/token".into());
+        assert!(Authenticator::new_with_preheld_jwks(bad_config, source.clone()).is_err());
+        let mut bad_config = config();
+        bad_config.strict_oauth = false;
+        assert!(Authenticator::new_with_preheld_jwks(bad_config, source.clone()).is_err());
+        assert!(PreheldJwks::from_verified_publication(&issuer,audience,&jwks_url,"noosphere",
+            &keyset, sha, Instant::now() - Duration::from_secs(90)).is_err());
+        assert!(PreheldJwks::from_verified_publication(&issuer,audience,&jwks_url,"noosphere",
+            &keyset, [0;32], Instant::now()).is_err());
+
+        let auth = Authenticator::new_with_preheld_jwks(config(), source.clone()).unwrap();
+        let pem = STANDARD.decode(OIDC_RSA_FIXTURE).unwrap();
+        let sign = EncodingKey::from_rsa_pem(&pem).unwrap();
+        let token = |claims: &serde_json::Value, kid: &str| {
+            let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
+            header.kid = Some(kid.into());
+            encode(&header,claims,&sign).unwrap()
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let claims = json!({"iss":issuer,"aud":audience,"sub":"independent-fixture-reader",
+            "iat":now,"nbf":now-1,"exp":now+120,"scope":"noosphere","jti":"fixture-unique"});
+        let good = token(&claims,"fixture");
+        assert!(auth.authenticate_token(&http::HeaderMap::new(), &good).await.is_ok());
+        for (field, wrong) in [
+            ("iss", json!("https://foreign.example/realms/fixture")),
+            ("aud", json!("https://foreign.example/mcp")),
+            ("sub", json!("")),
+            ("scope", json!("unrelated")),
+            ("exp", json!(now-1)),
+            ("nbf", json!(now+60)),
+        ] {
+            let mut invalid = claims.clone();
+            invalid[field] = wrong;
+            assert!(auth.authenticate_token(&http::HeaderMap::new(), &token(&invalid,"fixture")).await.is_err(),"{field}");
+        }
+        assert!(auth.authenticate_token(&http::HeaderMap::new(), &token(&claims,"unseen-kid")).await.is_err());
+        let (prefix, signature) = good.rsplit_once('.').unwrap();
+        let first = if signature.starts_with('A') { 'B' } else { 'A' };
+        let corrupt = format!("{prefix}.{first}{}", &signature[1..]);
+        assert!(auth.authenticate_token(&http::HeaderMap::new(), &corrupt).await.is_err());
+        assert!(auth.test_preheld_retirement_at_issuance(&good).await.is_err());
+        assert!(auth.authenticate_token(&http::HeaderMap::new(), &good).await.is_err());
+        assert_eq!(trap.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
     }
 
     fn test_jwks(kid: &str) -> JwkSet {
