@@ -2194,6 +2194,33 @@ pub enum ToolCapabilitySelector {
     Posture(GuardedActionOperationClass),
 }
 
+/// Maximum number of configured entries accepted by subset validation.
+pub const TOOL_SUBSET_MAX_ENTRIES: usize = 128;
+/// Maximum UTF-8 byte length of a configured tool name.
+pub const TOOL_SUBSET_MAX_NAME_BYTES: usize = 256;
+
+/// Failure of an inventory subset assertion. The result conveys no call permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolSubsetError {
+    /// The batch exceeded the entry bound; no names were evaluated.
+    TooManyEntries,
+    /// A malformed entry (zero-based index); its raw bytes are not echoed.
+    InvalidName(usize),
+    /// One exact name appeared more than once.
+    DuplicateName(String),
+    /// Canonically ordered semantic mismatches, at most the configured entry count.
+    Mismatches(Vec<(String, ToolSubsetMismatch)>),
+}
+
+/// Why an exact registered name failed a subset assertion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSubsetMismatch {
+    /// Not a registered name, even if unknown calls otherwise have compatibility treatment.
+    Unknown,
+    /// Registered, but not in the requested selector and operation-policy intersection.
+    OutsideSelection,
+}
+
 /// Inventory of registered tool capabilities.
 #[derive(Debug, Clone, Default)]
 pub struct ToolInventory {
@@ -2296,24 +2323,71 @@ impl ToolInventory {
     ) -> Vec<&ToolCapability> {
         self.capabilities()
             .into_iter()
-            .filter(|cap| policy.allows_capability(cap, operation))
-            .filter(|cap| {
-                let read_only = cap.read_only()
-                    && cap
-                        .risk_posture()
-                        .is_none_or(|posture| posture.is_read_only());
-                if policy.read_only_only && !read_only {
-                    return false;
-                }
-                match selector {
-                    ToolCapabilitySelector::ReadOnly => read_only,
-                    ToolCapabilitySelector::Mutating => !read_only,
-                    ToolCapabilitySelector::Posture(class) => cap
-                        .risk_posture()
-                        .is_some_and(|posture| posture.operation_class == class),
-                }
-            })
+            .filter(|cap| Self::matches_selection(cap, selector, operation, policy))
             .collect()
+    }
+
+    fn matches_selection(
+        cap: &ToolCapability,
+        selector: ToolCapabilitySelector,
+        operation: ToolOperation,
+        policy: &ToolInventoryPolicy,
+    ) -> bool {
+        if !policy.allows_capability(cap, operation) {
+            return false;
+        }
+        let read_only = cap.read_only()
+            && cap.risk_posture().is_none_or(|posture| posture.is_read_only());
+        if policy.read_only_only && !read_only {
+            return false;
+        }
+        match selector {
+            ToolCapabilitySelector::ReadOnly => read_only,
+            ToolCapabilitySelector::Mutating => !read_only,
+            ToolCapabilitySelector::Posture(class) => cap
+                .risk_posture()
+                .is_some_and(|posture| posture.operation_class == class),
+        }
+    }
+
+    /// Assert that every configured exact name belongs to this selector and operation.
+    ///
+    /// An empty subset is valid, not a claim of completeness. Reject unknown names even
+    /// under a compatibility policy. No alias, whitespace normalization, tool invocation,
+    /// or authorization decision is performed. Semantic diagnostics are in name order.
+    pub fn validate_capability_subset(
+        &self,
+        names: &[&str],
+        selector: ToolCapabilitySelector,
+        operation: ToolOperation,
+        policy: &ToolInventoryPolicy,
+    ) -> Result<(), ToolSubsetError> {
+        if names.len() > TOOL_SUBSET_MAX_ENTRIES {
+            return Err(ToolSubsetError::TooManyEntries);
+        }
+        for (i, name) in names.iter().enumerate() {
+            if name.is_empty() || name.len() > TOOL_SUBSET_MAX_NAME_BYTES
+                || *name != name.trim() || name.chars().any(char::is_control)
+            {
+                return Err(ToolSubsetError::InvalidName(i));
+            }
+        }
+        let mut ordered = names.to_vec();
+        ordered.sort_unstable();
+        if let Some(duplicate) = ordered.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(ToolSubsetError::DuplicateName(duplicate[0].to_owned()));
+        }
+        let mismatches: Vec<_> = ordered.into_iter().filter_map(|name| {
+            let mismatch = match self.entries.get(name) {
+                None => ToolSubsetMismatch::Unknown,
+                Some(cap) if !Self::matches_selection(cap, selector, operation, policy) => {
+                    ToolSubsetMismatch::OutsideSelection
+                }
+                Some(_) => return None,
+            };
+            Some((name.to_owned(), mismatch))
+        }).collect();
+        if mismatches.is_empty() { Ok(()) } else { Err(ToolSubsetError::Mismatches(mismatches)) }
     }
 
     /// Check whether a tool is allowed for an operation under a policy.
@@ -6577,5 +6651,36 @@ mod tests {
             .with_read_only(false)
             .with_risk_posture(GuardedActionPosture::no_mutation_proof());
         assert!(proof.read_only());
+    }
+}
+
+
+#[cfg(test)]
+mod bounded_subset_tests {
+    use super::*;
+
+    #[test]
+    fn subset_rejects_stale_and_mutating_names_in_stable_order() {
+        let inv = ToolInventory::from_capabilities([
+            ToolCapability::new("read.new").with_read_only(true),
+            ToolCapability::new("write.tool").with_read_only(false),
+        ]).unwrap();
+        let policy = ToolInventoryPolicy::strict();
+        let validate = |names: &[&str]| inv.validate_capability_subset(
+            names, ToolCapabilitySelector::ReadOnly, ToolOperation::Call, &policy,
+        );
+        assert_eq!(validate(&[]), Ok(()));
+        assert_eq!(validate(&["read.new"]), Ok(()));
+        let expected = Err(ToolSubsetError::Mismatches(vec![
+            ("read.old".to_owned(), ToolSubsetMismatch::Unknown),
+            ("write.tool".to_owned(), ToolSubsetMismatch::OutsideSelection),
+        ]));
+        assert_eq!(validate(&["write.tool", "read.old", "read.new"]), expected);
+        assert_eq!(validate(&["read.old", "read.new", "write.tool"]), expected);
+        assert_eq!(validate(&["read.new", "read.new"]), Err(ToolSubsetError::DuplicateName("read.new".into())));
+        for bad in ["", " read.new", "read.new ", "read.\nnew", &"\u{00e9}".repeat(129)] {
+            assert_eq!(validate(&["read.new", bad]), Err(ToolSubsetError::InvalidName(1)));
+        }
+        assert_eq!(validate(&["read.new"; TOOL_SUBSET_MAX_ENTRIES+1]), Err(ToolSubsetError::TooManyEntries));
     }
 }
