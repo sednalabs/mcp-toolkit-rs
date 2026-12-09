@@ -36,9 +36,14 @@ impl std::fmt::Debug for PreheldJwks {
 
 fn parse_endpoint(raw: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(raw).ok()?;
-    if url.scheme() != "https" || url.host_str().is_none() ||
-        !url.username().is_empty() || url.password().is_some() ||
-        url.query().is_some() || url.fragment().is_some() || url.as_str() != raw {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str() != raw
+    {
         return None;
     }
     Some(url)
@@ -56,19 +61,28 @@ impl PreheldJwks {
     /// No fetch occurs. The caller supplies the original monotonic observation
     /// instant, not a re-timestamped cached/file-read time.
     pub fn from_verified_publication(
-        issuer: &str, audience: &str, jwks_url: &str, scope: &str,
-        bytes: &[u8], expected_sha256: [u8; 32], observed_at: Instant,
+        issuer: &str,
+        audience: &str,
+        jwks_url: &str,
+        scope: &str,
+        bytes: &[u8],
+        expected_sha256: [u8; 32],
+        observed_at: Instant,
     ) -> Result<Self, AuthError> {
         let i = parse_endpoint(issuer).ok_or_else(unavailable)?;
         let audience_url = parse_endpoint(audience).ok_or_else(unavailable)?;
         let realm = i.path().rsplit_once("/realms/").map(|(_, realm)| realm);
-        let actual_sha: [u8;32] = Sha256::digest(bytes).into();
-        if !realm.is_some_and(|realm| !realm.is_empty() && !realm.contains('/')) ||
-            audience_url.path() != "/mcp" ||
-            jwks_url != format!("{issuer}/protocol/openid-connect/certs") ||
-            scope.is_empty() || scope.len() > 64 || scope.chars().any(char::is_whitespace) ||
-            bytes.is_empty() || bytes.len() > MAX_BYTES ||
-            actual_sha != expected_sha256 {
+        let actual_sha: [u8; 32] = Sha256::digest(bytes).into();
+        if !realm.is_some_and(|realm| !realm.is_empty() && !realm.contains('/'))
+            || audience_url.path() != "/mcp"
+            || jwks_url != format!("{issuer}/protocol/openid-connect/certs")
+            || scope.is_empty()
+            || scope.len() > 64
+            || scope.chars().any(char::is_whitespace)
+            || bytes.is_empty()
+            || bytes.len() > MAX_BYTES
+            || actual_sha != expected_sha256
+        {
             return Err(unavailable());
         }
         let now = Instant::now();
@@ -77,23 +91,42 @@ impl PreheldJwks {
             return Err(unavailable());
         }
         let data: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
-        let list = data.get("keys").and_then(serde_json::Value::as_array).ok_or_else(unavailable)?;
+        let list = data
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(unavailable)?;
         let mut kids = BTreeSet::new();
-        if list.is_empty() || list.len() > 32 || !list.iter().all(|key| {
-            key.as_object().is_some_and(|map|
-                map.get("kid").and_then(serde_json::Value::as_str).is_some_and(|kid|
-                    !kid.is_empty() && kid.len() <= 128 && kids.insert(kid)) &&
-                !["d", "p", "q", "dp", "dq", "qi", "oth", "k"].iter().any(|p| map.contains_key(*p)))
-        }) {
+        if list.is_empty()
+            || list.len() > 32
+            || !list.iter().all(|key| {
+                key.as_object().is_some_and(|map| {
+                    map.get("kid")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|kid| !kid.is_empty() && kid.len() <= 128 && kids.insert(kid))
+                        && !["d", "p", "q", "dp", "dq", "qi", "oth", "k"]
+                            .iter()
+                            .any(|p| map.contains_key(*p))
+                })
+            })
+        {
             return Err(unavailable());
         }
         let keys = serde_json::from_slice(bytes).map_err(|_| unavailable())?;
-        Ok(Self { issuer: issuer.into(), audience: audience.into(), jwks_url: jwks_url.into(),
-            scope: scope.into(), keys, until, retired: AtomicBool::new(false) })
+        Ok(Self {
+            issuer: issuer.into(),
+            audience: audience.into(),
+            jwks_url: jwks_url.into(),
+            scope: scope.into(),
+            keys,
+            until,
+            retired: AtomicBool::new(false),
+        })
     }
 
     /// Permanently withdraw this instance; no late cached read remains valid.
-    pub fn retire(&self) { self.retired.store(true, Ordering::Release); }
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
 
     pub(crate) fn ensure_current(&self) -> Result<(), AuthError> {
         if self.retired.load(Ordering::Acquire) || Instant::now() >= self.until {
@@ -108,9 +141,10 @@ impl PreheldJwks {
     }
 
     pub(crate) fn matches(&self, config: &AuthConfig) -> bool {
-        config.issuer.as_deref() == Some(self.issuer.as_str()) &&
-        config.audience.as_deref() == Some(self.audience.as_str()) &&
-        config.jwks_url.as_deref() == Some(self.jwks_url.as_str()) &&
-        config.required_scopes.len() == 1 && config.required_scopes[0] == self.scope
+        config.issuer.as_deref() == Some(self.issuer.as_str())
+            && config.audience.as_deref() == Some(self.audience.as_str())
+            && config.jwks_url.as_deref() == Some(self.jwks_url.as_str())
+            && config.required_scopes.len() == 1
+            && config.required_scopes[0] == self.scope
     }
 }

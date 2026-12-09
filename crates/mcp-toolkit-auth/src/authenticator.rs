@@ -66,12 +66,20 @@ impl Authenticator {
     /// authenticator, substituting already held public keys for HTTP fetch.
     /// A missing/expired proof or unknown key never reaches the network.
     pub fn new_with_preheld_jwks(
-        config: AuthConfig, source: Arc<crate::PreheldJwks>,
+        config: AuthConfig,
+        source: Arc<crate::PreheldJwks>,
     ) -> Result<Self, AuthError> {
-        if config.mode != AuthMode::Jwks || !config.strict_oauth || config.actor_claim != "sub" ||
-            config.introspection_url.is_some() || config.introspection_force ||
-            config.clock_skew_s != 0.0 || !source.matches(&config) {
-            return Err(AuthError::ConfigError("preheld JWKS requires the exact strict issuer/resource configuration".into()));
+        if config.mode != AuthMode::Jwks
+            || !config.strict_oauth
+            || config.actor_claim != "sub"
+            || config.introspection_url.is_some()
+            || config.introspection_force
+            || config.clock_skew_s != 0.0
+            || !source.matches(&config)
+        {
+            return Err(AuthError::ConfigError(
+                "preheld JWKS requires the exact strict issuer/resource configuration".into(),
+            ));
         }
         source.ensure_current()?;
         let mut this = Self::new(config)?;
@@ -349,13 +357,17 @@ impl Authenticator {
             "actor_hash": hash_identifier(&context.actor),
             "token_ref": context.token_ref,
         });
-        let issued = self.issue_verified_context(context)
+        let issued = self
+            .issue_verified_context(context)
             .map_err(SenderConstrainedAuthError::Authentication)?;
         auth_debug_event("auth.dpop_success", log);
         Ok(issued)
     }
 
-    fn issue_verified_context(&self, context: AuthContext) -> Result<VerifiedAuthContext, AuthError> {
+    fn issue_verified_context(
+        &self,
+        context: AuthContext,
+    ) -> Result<VerifiedAuthContext, AuthError> {
         // This is the issuance boundary for all verified contexts. In
         // particular, sender-constrained proof verification can await its
         // replay store after JWKS decoding. Issued contexts are not a
@@ -363,18 +375,25 @@ impl Authenticator {
         if let Some(source) = &self.preheld_jwks {
             source.ensure_current()?;
         }
-        Ok(VerifiedAuthContext::from_authenticator(context, self.provenance_marker.clone()))
+        Ok(VerifiedAuthContext::from_authenticator(
+            context,
+            self.provenance_marker.clone(),
+        ))
     }
 
     #[cfg(test)]
     pub(crate) async fn test_preheld_retirement_at_issuance(
-        &self, token: &str,
+        &self,
+        token: &str,
     ) -> Result<VerifiedAuthContext, AuthError> {
         let context = self
             .authenticate_token_with_binding(token, TokenBinding::BearerOnly)
             .await
             .expect("valid synthetic token before retirement");
-        self.preheld_jwks.as_ref().expect("preheld fixture").retire();
+        self.preheld_jwks
+            .as_ref()
+            .expect("preheld fixture")
+            .retire();
         self.issue_verified_context(context)
     }
 
