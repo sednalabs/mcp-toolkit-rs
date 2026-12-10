@@ -48,4 +48,5 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/sednalabs/rust-sdk"]
+# The toolkit-owned OAuth2 source is constrained to one package, exact revision and expiry by advisory_exception_check.py.
+allow-git = ["https://github.com/sednalabs/rust-sdk", "https://github.com/sednalabs/mcp-toolkit-rs"]

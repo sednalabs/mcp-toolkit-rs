@@ -15,6 +15,19 @@ Labs maintainers own patch review, security response, downstream compatibility,
 and the return to a maintained upstream source. Issue #280 retains the
 reassessment lineage; this earlier deadline supersedes its prior interval.
 
+### 2026-12-10 maintainer authorization for remediation
+
+The repository owner expressly authorized delivery of the outstanding migration
+(Ops w19008#159945, w21049#159946). This records a new bounded local-source
+custody decision, not retrospective approval of the expired interval.
+Sedna Labs maintainers own the current port and its qualified EdDSA dependency
+correction until **2027-01-09 00:00 UTC**, or earlier on a relevant advisory,
+upstream replacement, defect, or provenance change. The expiry is enforced by
+the repository source custody check. No algorithm, nonce or replay policy change
+and no advisory suppression are authorized. The independent review and required
+hosted/downstream gates remain mandatory; this decision does not itself authorize
+publication, production activation or an unqualified merge. See w21049 and #280.
+
 The approved exception is limited to local source custody and the existing weak
 independent-adoption evidence. It does not waive advisory, license, review,
 compatibility, hosted checks, or publication gates. `deny.toml` ignores remain

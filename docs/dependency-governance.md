@@ -180,3 +180,26 @@ Current scoped exceptions:
   WebPKI root trust bundles used by TLS stacks.
 - `tiny-keccak`: `CC0-1.0`, pulled transitively through hashing/data-frame
   dependencies used by DuckDB/Arrow-backed scratchpad support.
+
+## Temporary released-base OAuth2 Time source custody (10 December 2026)
+
+Under explicit owner delivery authorization (Ops w19008#159945 and w21049#159946),
+prepare the pinned source https://github.com/sednalabs/mcp-toolkit-rs/tree/574a0eb774579d10a961aac93f1f8e88001923f5 for qualification.
+It is based on upstream OAuth2 5.0.0, tag commit f3424b4b2190c83c6d031fdc71eed2351d49e0df,
+with 29 unchanged included files verified by blob identity and the original MIT/Apache-2.0
+licenses. The three-file Time port removes Chrono and preserves the tested whole-second
+and device-deadline behavior; prior diagnostic Chromium, native and integrated evidence:
+https://github.com/sednalabs/mcp-toolkit-rs/actions/runs/47859614209.
+Public Rust timestamp types and leap-second behavior are not equivalent; the portable
+source requires fresh exact-head qualification and independent review before merge.
+The maintained released-base port replaces the unmerged Jiff fork. No advisory ignore.
+
+Owner: Sedna Labs maintainers, w19008 / w21049; authorization expires **2027-01-09
+00:00 UTC** (30 days, no automatic renewal). The source guard restricts the added URL
+to OAuth2 5.0.0 and exactly one commit in the manifest and lock; any other package
+from that URL or source drift is rejected. The source-only branch is not a registry
+release and is not merged into main. No release publication while the unpublished
+source is required. Downstream root patches must use the same admitted immutable
+source and pass independent consumer qualification. Replace it with a reviewed
+published Chrono-free upstream release, or reassess explicitly before expiry.
+The former Chrono maintenance exception is removed, not extended.

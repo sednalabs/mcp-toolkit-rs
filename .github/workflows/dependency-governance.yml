@@ -64,6 +64,7 @@ jobs:
               "osv-scanner.toml",
               ".cargo/audit.toml",
               ".cargo/advisory-exceptions.toml",
+              ".cargo/source-custody.toml",
               "scripts/advisory_exception_check.py",
               "scripts/test_advisory_exception_check.py",
               "scripts/dependency_governance_check.sh",
