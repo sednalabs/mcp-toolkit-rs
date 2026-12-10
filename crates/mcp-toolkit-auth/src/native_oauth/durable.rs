@@ -746,15 +746,13 @@ mod tests {
         let (left, right) = tokio::join!(first.begin(request()), second.begin(request()));
         assert!(matches!(
             (left, right),
-            (Ok(_), Err(NativeOAuthError::Capacity))
-                | (Err(NativeOAuthError::Capacity), Ok(_))
+            (Ok(_), Err(NativeOAuthError::Capacity)) | (Err(NativeOAuthError::Capacity), Ok(_))
         ));
         let mut legit = request();
         legit.client_id = "second".into();
         let pending = second.begin(legit.clone()).await.unwrap();
         drop(first);
-        let replacement =
-            DurableNativeOAuthBackend::new(policy, repo, Arc::new(Codec)).unwrap();
+        let replacement = DurableNativeOAuthBackend::new(policy, repo, Arc::new(Codec)).unwrap();
         assert!(matches!(
             replacement.begin(request()).await,
             Err(NativeOAuthError::Capacity)
