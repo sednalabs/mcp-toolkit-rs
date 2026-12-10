@@ -729,6 +729,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_admission_is_shared_by_independent_backends() {
+        let repo = Arc::new(Repo::default());
+        let mut policy = config();
+        policy.limits.max_pending = 5;
+        let mut other = policy.clients[0].clone();
+        other.client_id = "second".into();
+        policy.clients.push(other);
+        let first =
+            DurableNativeOAuthBackend::new(policy.clone(), repo.clone(), Arc::new(Codec)).unwrap();
+        let second =
+            DurableNativeOAuthBackend::new(policy.clone(), repo.clone(), Arc::new(Codec)).unwrap();
+        first.begin(request()).await.unwrap();
+        second.begin(request()).await.unwrap();
+        repo.conflict.store(true, Ordering::SeqCst);
+        let (left, right) = tokio::join!(first.begin(request()), second.begin(request()));
+        assert!(matches!(
+            (left, right),
+            (Ok(_), Err(NativeOAuthError::Capacity))
+                | (Err(NativeOAuthError::Capacity), Ok(_))
+        ));
+        let mut legit = request();
+        legit.client_id = "second".into();
+        let pending = second.begin(legit.clone()).await.unwrap();
+        drop(first);
+        let replacement =
+            DurableNativeOAuthBackend::new(policy, repo, Arc::new(Codec)).unwrap();
+        assert!(matches!(
+            replacement.begin(request()).await,
+            Err(NativeOAuthError::Capacity)
+        ));
+        replacement.begin(legit.clone()).await.unwrap();
+        assert!(matches!(
+            replacement.begin(legit).await,
+            Err(NativeOAuthError::Capacity)
+        ));
+        second
+            .complete(
+                pending.expose_secret(),
+                "legit".into(),
+                &scopes(),
+                Arc::new("legit".into()),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn storage_loss_and_policy_mismatch_deny_without_local_fallback() {
         let repo = Arc::new(Repo::default());
         let first = backend(repo.clone());
