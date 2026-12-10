@@ -48,6 +48,9 @@ pub struct NativePublicClient {
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct NativeOAuthLimits {
+    /// Global capacity for pending transactions and unredeemed codes.
+    /// With multiple registered clients, each client may occupy at most
+    /// half this budget rounded up; a single client retains the full budget.
     pub max_pending: usize,
     pub max_grants: usize,
     pub pending_ttl: Duration,
@@ -423,6 +426,24 @@ impl<C> NativeOAuthStore<C> {
         let now = Instant::now();
         state.prune(now);
         if state.pending.len() + state.codes.len() >= self.config.limits.max_pending {
+            return Err(NativeOAuthError::Capacity);
+        }
+        // Check the validated registration under the same lock as the global
+        // admission and insert. Codes retain the slot until consumed or expired.
+        // Existing state is never evicted to accommodate a new authorization.
+        let client_limit = if self.config.clients.len() == 1 {
+            self.config.limits.max_pending
+        } else {
+            self.config.limits.max_pending.div_ceil(2)
+        };
+        let client_pending = state
+            .pending
+            .values()
+            .map(|item| &item.request.client_id)
+            .chain(state.codes.values().map(|item| &item.request.client_id))
+            .filter(|client_id| *client_id == &request.client_id)
+            .count();
+        if client_pending >= client_limit {
             return Err(NativeOAuthError::Capacity);
         }
         let id = fresh_secret();
@@ -889,6 +910,76 @@ mod tests {
             .1
             .into_owned()
     }
+    #[test]
+    fn client_admission_preserves_live_state_and_counts_codes() {
+        let mut config = fixture().config.clone();
+        config.limits.max_pending = 5;
+        for name in ["second", "third"] {
+            let mut client = config.clients[0].clone();
+            client.client_id = name.into();
+            config.clients.push(client);
+        }
+        let store = NativeOAuthStore::<String>::new(config).unwrap();
+        let mut second = request();
+        second.client_id = "second".into();
+        let legit = store.begin(second.clone()).unwrap();
+        let first = store.begin(request()).unwrap();
+        store.begin(request()).unwrap();
+        store.begin(request()).unwrap();
+        assert!(matches!(
+            store.begin(request()),
+            Err(NativeOAuthError::Capacity)
+        ));
+        let redirect = store
+            .complete(
+                first.expose_secret(),
+                "verified-subject".into(),
+                &scopes(),
+                Arc::new("upstream-private".into()),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.begin(request()),
+            Err(NativeOAuthError::Capacity)
+        ));
+        let mut third = request();
+        third.client_id = "third".into();
+        store.begin(third.clone()).unwrap();
+        assert!(matches!(
+            store.begin(third),
+            Err(NativeOAuthError::Capacity)
+        ));
+        let code = Url::parse(redirect.expose_secret())
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        store
+            .exchange_code("fixture", CALLBACK, RESOURCE, &code, VERIFIER)
+            .unwrap();
+        store.begin(request()).unwrap();
+        // Expire only noisy-client pending entries without sleeping.
+        {
+            let mut state = store.state.lock().unwrap();
+            for item in state.pending.values_mut() {
+                if item.request.client_id == "fixture" {
+                    item.expires = Instant::now();
+                }
+            }
+        }
+        store.begin(request()).unwrap();
+        store
+            .complete(
+                legit.expose_secret(),
+                "legit".into(),
+                &scopes(),
+                Arc::new("legit".into()),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn exact_redirect_resource_pkce_and_single_use() {
         let store = fixture();
