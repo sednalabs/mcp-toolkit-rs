@@ -1,7 +1,0 @@
-/target
-.DS_Store
-.env
-.env.*
-coverage/
-.idea/
-.vscode/

@@ -1,8 +1,5 @@
-target/
-Cargo.lock
-# The audited workspace lockfile must remain visible to dependency scanners.
-!/Cargo.lock
-.tmp/
-.build-helper/
-__pycache__/
-*.pyc
+.idea/**
+*.iml
+/target
+/Cargo.lock
+*~
