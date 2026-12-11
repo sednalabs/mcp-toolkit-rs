@@ -121,5 +121,66 @@ class AdvisoryExceptionChecks(unittest.TestCase):
         self.assertEqual(self.check(), [])
 
 
+    def test_source_custody_exact_pin_and_expiry(self):
+        url = "https://github.com/sednalabs/mcp-toolkit-rs"
+        rev = "574a0eb774579d10a961aac93f1f8e88001923f5"
+        source = f"git+{url}?rev={rev}#{rev}"
+        path = self.root / ".cargo/source-custody.toml"
+        path.write_text(f'''[oauth2]
+owner = "Maintainers"
+work_item = "w19008"
+approval_ref = "w19008#159945"
+approved_on = 2026-12-10
+expires = 2027-01-09
+version = "5.0.0"
+url = "{url}"
+rev = "{rev}"
+''')
+        deny = self.root / "deny.toml"
+        deny.write_text(IGNORE + f'\n[sources]\nallow-git = ["{url}"]\n')
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(f'[patch.crates-io]\noauth2 = {{ git = "{url}", rev = "{rev}" }}\n')
+        lock = self.root / "Cargo.lock"
+        old = lock.read_text()
+        valid = old + f'\n[[package]]\nname = "oauth2"\nversion = "5.0.0"\nsource = "{source}"\n'
+        lock.write_text(valid)
+        self.assertEqual(self.check(date(2026, 12, 10)), [])
+        lock.write_text(valid.replace('version = "5.0.0"', 'version = "5.1.0"'))
+        self.assertTrue(self.check(date(2026, 12, 10)))
+        lock.write_text(valid + f'\n[[package]]\nname = "other"\nversion = "1.0.0"\nsource = "{source}"\n')
+        self.assertTrue(self.check(date(2026, 12, 10)))
+        lock.write_text(valid)
+        manifest.write_text(f'[patch.crates-io]\noauth2 = {{ git = "{url}", rev = "other" }}\n')
+        self.assertTrue(self.check(date(2026, 12, 10)))
+        manifest.write_text(f'[patch.crates-io]\noauth2 = {{ git = "{url}", rev = "{rev}" }}\n')
+        path.unlink()
+        self.assertTrue(self.check(date(2026, 12, 10)))
+
+    def test_expired_or_publishable_dpop_custody_fails(self):
+        self.record.unlink()
+        self.osv.unlink()
+        (self.root / ".cargo/audit.toml").unlink()
+        (self.root / "deny.toml").write_text('[advisories]\nignore = []\n')
+        (self.root / "Cargo.lock").write_text('[[package]]\nname = "dpop-verifier"\nversion = "4.4.1"\n')
+        vendor = self.root / "vendor/dpop-verifier"
+        vendor.mkdir(parents=True)
+        manifest = vendor / "Cargo.toml"
+        manifest.write_text('[package]\nname = "dpop-verifier"\nversion = "4.4.1"\npublish = false\n')
+        path = self.root / ".cargo/source-custody.toml"
+        self.assertTrue(self.check(date(2026, 12, 10)))
+        path.write_text('''[dpop]
+owner = "Maintainers"
+work_item = "w21049"
+approval_ref = "w19008#159945"
+approved_on = 2026-12-10
+expires = 2027-01-09
+version = "4.4.1"
+''')
+        self.assertEqual(self.check(date(2026, 12, 10)), [])
+        self.assertTrue(self.check(date(2027, 1, 9)))
+        manifest.write_text(manifest.read_text().replace("false", "true"))
+        self.assertTrue(self.check(date(2026, 12, 10)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -115,6 +115,69 @@ def validate(root: Path, today: date | None = None) -> list[str]:
             errors.append(f"{label}: ignored advisories must be explicit advisory IDs")
         elif len(ignored) != len(set(ignored)) or set(ignored) != set(approved):
             errors.append(f"{label}: ignored advisories must exactly match the reviewed exception records")
+    errors.extend(validate_source_custody(root, today, packages))
+    return errors
+
+
+
+def validate_source_custody(root: Path, today: date, packages: list) -> list[str]:
+    """Limit an expressly authorized temporary source to its exact package and commit."""
+    errors: list[str] = []
+    source_url = "https://github.com/sednalabs/mcp-toolkit-rs"
+    try:
+        records = read_toml(root / ".cargo/source-custody.toml", optional=True)
+        allowed = read_toml(root / "deny.toml").get("sources", {}).get("allow-git", [])
+        local = [
+            p for p in packages if isinstance(p, dict)
+            and str(p.get("source", "")).startswith("git+" + source_url)
+        ]
+        dpop = [p for p in packages if isinstance(p, dict) and p.get("name") == "dpop-verifier"]
+        if set(records) - {"oauth2", "dpop"}:
+            errors.append("source custody contains unknown records")
+        for name in ("oauth2", "dpop"):
+            record = records.get(name)
+            needed = (source_url in allowed or bool(local)) if name == "oauth2" else bool(dpop)
+            if not needed and record is None:
+                continue
+            if not isinstance(record, dict):
+                errors.append(f"{name}: bounded source custody record required")
+                continue
+            for field in ("owner", "work_item", "approval_ref"):
+                if not isinstance(record.get(field), str) or not record[field].strip():
+                    errors.append(f"{name}: missing custody {field}")
+            approved, expires = record.get("approved_on"), record.get("expires")
+            if type(approved) is not date or type(expires) is not date or not (
+                0 < (expires - approved).days <= 30 and approved <= today < expires
+            ):
+                errors.append(f"{name}: source custody outside its authorized UTC interval")
+            if name == "oauth2":
+                rev = record.get("rev")
+                version = record.get("version")
+                if record.get("url") != source_url or version != "5.0.0" or not isinstance(rev, str) or not re.fullmatch(r"[0-9a-f]{40}", rev):
+                    errors.append("oauth2: invalid exact source custody identity")
+                    continue
+                expected_source = f"git+{source_url}?rev={rev}#{rev}"
+                if source_url not in allowed or len(local) != 1 or any(
+                    p.get("name") != "oauth2" or p.get("version") != version
+                    or p.get("source") != expected_source for p in local
+                ):
+                    errors.append("oauth2: added Git source must resolve only the admitted exact package")
+                manifest = read_toml(root / "Cargo.toml")
+                patch = manifest.get("patch", {}).get("crates-io", {}).get("oauth2")
+                if patch != {"git": source_url, "rev": rev}:
+                    errors.append("oauth2: manifest patch must match admitted revision")
+                if len([p for p in packages if p.get("name") == "oauth2"]) != 1:
+                    errors.append("oauth2: duplicate or missing locked package")
+            else:
+                if record.get("version") != "4.4.1" or len(dpop) != 1 or any(
+                    p.get("version") != record.get("version") or "source" in p for p in dpop
+                ):
+                    errors.append("dpop: only the exact local compatibility package is admitted")
+                manifest = read_toml(root / "vendor/dpop-verifier/Cargo.toml").get("package", {})
+                if manifest.get("name") != "dpop-verifier" or manifest.get("version") != record.get("version") or manifest.get("publish") is not False:
+                    errors.append("dpop: vendor package identity/publication guard failed")
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        errors.append(f"cannot read source custody inputs: {error}")
     return errors
 
 

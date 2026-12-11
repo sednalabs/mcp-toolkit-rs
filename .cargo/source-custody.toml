@@ -1,0 +1,17 @@
+[oauth2]
+owner = "Sedna Labs maintainers"
+work_item = "w19008/w21049"
+approval_ref = "w19008#159945"
+approved_on = 2026-12-10
+expires = 2027-01-09
+version = "5.0.0"
+url = "https://github.com/sednalabs/mcp-toolkit-rs"
+rev = "574a0eb774579d10a961aac93f1f8e88001923f5"
+
+[dpop]
+owner = "Sedna Labs maintainers"
+work_item = "w21049/#280"
+approval_ref = "w19008#159945"
+approved_on = 2026-12-10
+expires = 2027-01-09
+version = "4.4.1"

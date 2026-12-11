@@ -1,0 +1,24 @@
+[package]
+name = "duckdb-native-migration"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+build = "../../crates/mcp-toolkit-scratchpad/build.rs"
+license = "Apache-2.0"
+
+# Isolated until equivalent scratchpad projection and lifecycle are qualified.
+[workspace]
+
+[lib]
+path = "../../crates/mcp-toolkit-scratchpad/src/native.rs"
+
+[dependencies]
+libduckdb-sys = { version = "=1.10506.1", default-features = false, features = ["bundled"] }
+serde_json = "=1.0.154"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[build-dependencies]
+cc = "1"
