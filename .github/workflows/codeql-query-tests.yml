@@ -58,7 +58,7 @@ jobs:
       - name: Set up CodeQL
         # github/codeql-action v4
         id: setup-codeql
-        uses: github/codeql-action/setup-codeql@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        uses: github/codeql-action/setup-codeql@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
 
       - name: Install query pack dependencies
         shell: bash
@@ -96,7 +96,7 @@ jobs:
       - name: Set up CodeQL
         # github/codeql-action v4
         id: setup-codeql
-        uses: github/codeql-action/setup-codeql@cdf488f595d80d6e07e03d4674febd5ab45fa938
+        uses: github/codeql-action/setup-codeql@536ab0cf61cdc964bbc218ac93b5274e7c297b2c
 
       - name: Install Rust toolkit contract query pack dependencies
         shell: bash

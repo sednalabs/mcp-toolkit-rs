@@ -158,7 +158,7 @@ jobs:
       - name: Cache cargo artifacts
         if: ${{ matrix.lane.tool != '' }}
         # swatinem/rust-cache v2
-        uses: swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        uses: swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f
         with:
           shared-key: dependency-governance-${{ runner.os }}
           workspaces: |
@@ -173,7 +173,7 @@ jobs:
       - name: Install governance tools
         if: ${{ matrix.lane.tool != '' }}
         # taiki-e/install-action v2
-        uses: taiki-e/install-action@0758d235715de2f3551eacc980d9ae8fce9342c3
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39
         with:
           tool: ${{ matrix.lane.tool }}
 
