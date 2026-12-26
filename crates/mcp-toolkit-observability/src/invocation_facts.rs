@@ -311,7 +311,7 @@ impl Invocation {
     pub fn start_attempt(&self) -> Option<InvocationAttempt<'_>> {
         let previous = self
             .attempts
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .ok()?;
         Some(InvocationAttempt {
             invocation: self,
