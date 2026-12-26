@@ -509,7 +509,9 @@ impl PrivateOtelRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::invocation_facts::{CacheDisposition, Invocation, InvocationRole, ToolLabelRegistry};
+    use crate::invocation_facts::{
+        CacheDisposition, Invocation, InvocationRole, ToolLabelRegistry,
+    };
     use crate::{RequestCorrelationId, TransportMode};
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
     use std::sync::{Condvar, Mutex};
@@ -520,7 +522,11 @@ mod tests {
             InvocationRole::Server,
             TransportMode::Stdio,
         );
-        Invocation::tool_call(context, &ToolLabelRegistry::default(), "unregistered-secret")
+        Invocation::tool_call(
+            context,
+            &ToolLabelRegistry::default(),
+            "unregistered-secret",
+        )
     }
 
     fn config() -> PrivateOtelConfig {
@@ -548,7 +554,12 @@ mod tests {
                             for attribute in point.attributes() {
                                 if !matches!(
                                     attribute.key.as_str(),
-                                    "role" | "transport" | "operation" | "tool" | "outcome" | "cache"
+                                    "role"
+                                        | "transport"
+                                        | "operation"
+                                        | "tool"
+                                        | "outcome"
+                                        | "cache"
                                 ) {
                                     increment(&self.0.forbidden_labels, 1);
                                 }
@@ -691,7 +702,9 @@ mod tests {
         let entries = log.entries.lock().unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|row| row.contains("_OTHER")));
-        assert!(entries.iter().all(|row| !row.contains("unregistered-secret")));
+        assert!(entries
+            .iter()
+            .all(|row| !row.contains("unregistered-secret")));
         assert!(entries.iter().all(|row| !row.contains("cache")));
         assert!(entries.iter().any(|row| row.contains(":attempt:1")));
         assert!(entries.iter().any(|row| row.contains(":attempt:2")));

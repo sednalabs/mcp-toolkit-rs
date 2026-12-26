@@ -26,7 +26,8 @@ Only the registered/fallback tool, closed role, transport, operation, outcome
 and logical cache labels are attached. No request/parent/event identifier,
 attempt ordinal, user/device identity or source payload is present in metric
 attributes. Ambient context is detached while recording metric observations.
-The SDK's own configured cardinality/overflow policy remains applicable;
+Consumers must reuse a bounded service registry, not create unbounded new
+registries across calls. The SDK's own configured cardinality/overflow policy remains applicable;
 do not infer exact per-label counts from overflowed series. Do not add these
 metrics to the existing facade families as if they were independent calls.
 
@@ -74,7 +75,10 @@ authenticated backend acknowledgment and separate receipt reconciliation.
 Numeric descriptor-stage facts remain in the v1 contract; this exporter
 slice maps logical and physical invocation observations only. No existing
 terminal tool diagnostics, tracing initialization or facade APIs are changed.
-No production endpoint is used by the native tests: fake SDK exporters check
+The path-scoped observability contract workflow exercises locked no-default,
+facade-only and OTel-only feature modes, in addition to the ordinary full
+qualification after retargeting. No production endpoint is used by the native
+tests: fake SDK exporters check
 actual aggregate numeric counts despite private queue saturation, closed
 attribute keys and unknown-label redaction, event ordinal, exporter failure
 separated from acceptance, and explicit shutdown.
