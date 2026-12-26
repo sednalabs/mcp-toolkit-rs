@@ -1,0 +1,46 @@
+name: Invocation observability contracts
+
+on:
+  pull_request:
+    paths:
+      - 'crates/mcp-toolkit-observability/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/invocation-observability-contracts.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: invocation-observability-contracts::${{ github.event_name }}::${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  invocation-observability:
+    name: Native feature-gated invocation and private sink tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.100.0
+      - name: Cache cargo artifacts
+        uses: swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
+        with:
+          shared-key: invocation-observability-contracts
+          cache-on-failure: "true"
+      - name: Test inert default-free invocation contract
+        run: cargo test --locked -p mcp-toolkit-observability --no-default-features --lib invocation_facts
+      - name: Test bounded facade metric registrations
+        run: cargo test --locked -p mcp-toolkit-observability --no-default-features --features metrics-facade --lib invocation_facts
+      - name: Test native SDK private sink with fake exporters
+        run: cargo test --locked -p mcp-toolkit-observability --no-default-features --features otel-export --lib private_otel_sink

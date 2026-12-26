@@ -26,9 +26,12 @@
 //! ## References
 //! * **DESIGN**: `docs/design/telemetry-standards.md`
 
+pub mod invocation_facts;
 pub mod logging;
 pub mod metrics_facade;
 pub mod otel_export;
+#[cfg(feature = "otel-export")]
+pub mod private_otel_sink;
 pub mod redaction;
 pub mod sanitize;
 pub mod tool_call_diagnostic;
