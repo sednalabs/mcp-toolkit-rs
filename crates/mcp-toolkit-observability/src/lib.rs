@@ -26,6 +26,8 @@
 //! ## References
 //! * **DESIGN**: `docs/design/telemetry-standards.md`
 
+#[cfg(feature = "guarded-otlp")]
+pub mod guarded_otlp;
 pub mod invocation_facts;
 pub mod logging;
 pub mod metrics_facade;
