@@ -105,7 +105,7 @@ impl HostValidationError {
 /// Parses a Host header value into host/port components.
 pub fn parse_host_header(header: &str) -> Option<ParsedHost> {
     let trimmed = header.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('@') {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
@@ -145,15 +145,20 @@ pub fn parse_host_header(header: &str) -> Option<ParsedHost> {
     })
 }
 
-/// Validates that a request Host header is present, well-formed, and allowlisted.
+/// Validates one request Host header as present, well-formed, and allowlisted.
+/// An invalid or duplicate present header is not treated as missing.
 pub fn validate_host_header(
     headers: &HeaderMap,
     allowed_hosts: &HashSet<String>,
 ) -> Result<ParsedHost, HostValidationError> {
-    let host_header = headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .ok_or(HostValidationError::MissingHost)?;
+    let mut hosts = headers.get_all(HOST).iter();
+    let host_header = hosts.next().ok_or(HostValidationError::MissingHost)?;
+    if hosts.next().is_some() {
+        return Err(HostValidationError::InvalidHost);
+    }
+    let host_header = host_header
+        .to_str()
+        .map_err(|_| HostValidationError::InvalidHost)?;
     let parsed = parse_host_header(host_header).ok_or(HostValidationError::InvalidHost)?;
     if !allowed_hosts.contains(&parsed.host) {
         return Err(HostValidationError::NotAllowed);
@@ -269,11 +274,8 @@ pub fn base_url(
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("http");
-    let host = headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_host_header)
-        .filter(|parsed| allowed_hosts.contains(&parsed.host))
+    let host = validate_host_header(headers, allowed_hosts)
+        .ok()
         .map(format_host)
         .unwrap_or_else(|| default_host.to_string());
     format!("{scheme}://{host}")
@@ -284,7 +286,9 @@ fn normalize_port(port: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+    if trimmed.chars().all(|ch| ch.is_ascii_digit()) && trimmed.parse::<u16>().is_ok() {
+        // Preserve the legacy textual port representation, including leading
+        // zeroes, while refusing an unrepresentable explicit port.
         Some(trimmed.to_string())
     } else {
         None
@@ -519,6 +523,139 @@ mod tests {
         let allowed: HashSet<String> = ["localhost".to_string()].into_iter().collect();
         let err = validate_host_header(&headers, &allowed).expect_err("error");
         assert_eq!(err, HostValidationError::NotAllowed);
+    }
+
+    #[test]
+    fn legacy_host_preserves_string_ports_and_empty_deny() {
+        let mut headers = HeaderMap::new();
+        let allowed: HashSet<String> = ["example.com".into(), "::1".into()];
+        for (raw, port, expected_url) in [
+            ("EXAMPLE.com:00080", "00080", "http://example.com:00080"),
+            ("example.com:65535", "65535", "http://example.com:65535"),
+            ("[::1]:00080", "00080", "http://[::1]:00080"),
+        ] {
+            headers.insert(HOST, raw.parse().expect("header"));
+            assert_eq!(
+                validate_host_header(&headers, &allowed)
+                    .expect("allowed")
+                    .port
+                    .as_deref(),
+                Some(port)
+            );
+            assert_eq!(
+                base_url(&headers, &allowed, "fallback.invalid"),
+                expected_url
+            );
+            assert_eq!(
+                validate_host_header(&headers, &HashSet::new()),
+                Err(HostValidationError::NotAllowed)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_host_rejects_duplicates_userinfo_and_invalid_present_values() {
+        let mut headers = HeaderMap::new();
+        let allowed: HashSet<String> = [
+            "example.com".into(),
+            "::1".into(),
+            "user@example.com".into(),
+        ];
+        assert_eq!(
+            validate_host_header(&headers, &allowed),
+            Err(HostValidationError::MissingHost)
+        );
+        for raw in [
+            "example.com:65536",
+            "example.com:",
+            "example.com:invalid",
+            "[::1]:65536",
+            "user@example.com",
+        ] {
+            headers.insert(HOST, raw.parse().expect("header"));
+            assert!(parse_host_header(raw).is_none());
+            assert_eq!(
+                validate_host_header(&headers, &allowed),
+                Err(HostValidationError::InvalidHost)
+            );
+            assert_eq!(
+                base_url(&headers, &allowed, "fallback.invalid"),
+                "http://fallback.invalid"
+            );
+        }
+        headers.insert(
+            HOST,
+            http::HeaderValue::from_bytes(&[0xff]).expect("opaque header"),
+        );
+        assert_eq!(
+            validate_host_header(&headers, &allowed),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.insert(HOST, "example.com".parse().expect("header"));
+        headers.append(HOST, "example.com".parse().expect("header"));
+        assert_eq!(
+            validate_host_header(&headers, &allowed),
+            Err(HostValidationError::InvalidHost)
+        );
+        assert_eq!(
+            base_url(&headers, &allowed, "fallback.invalid"),
+            "http://fallback.invalid"
+        );
+    }
+
+    #[test]
+    fn legacy_missing_host_only_uri_fallback_matches_consumer_contract() {
+        // Same decision shape as the GA4 HTTP consumer: use legacy Host
+        // validation first, and inspect the URI only on genuinely MissingHost.
+        fn consumer_guard(
+            headers: &HeaderMap,
+            uri: &http::Uri,
+            allowed: &HashSet<String>,
+        ) -> Result<(), HostValidationError> {
+            match validate_host_header(headers, allowed) {
+                Ok(_) => Ok(()),
+                Err(HostValidationError::MissingHost) => {
+                    let authority = uri
+                        .authority()
+                        .map(|a| a.as_str())
+                        .ok_or(HostValidationError::MissingHost)?;
+                    let parsed =
+                        parse_host_header(authority).ok_or(HostValidationError::InvalidHost)?;
+                    if allowed.contains(&parsed.host) {
+                        Ok(())
+                    } else {
+                        Err(HostValidationError::NotAllowed)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        let allowed: HashSet<String> = ["example.com".into()];
+        let mut headers = HeaderMap::new();
+        let good: http::Uri = "https://example.com:443/mcp".parse().expect("URI");
+        assert_eq!(consumer_guard(&headers, &good, &allowed), Ok(()));
+        let bad: http::Uri = "https://example.com:65536/mcp".parse().expect("URI");
+        assert_eq!(
+            consumer_guard(&headers, &bad, &allowed),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.insert(
+            HOST,
+            http::HeaderValue::from_bytes(&[0xff]).expect("opaque header"),
+        );
+        assert_eq!(
+            consumer_guard(&headers, &good, &allowed),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.insert(HOST, "example.com".parse().expect("header"));
+        headers.append(HOST, "example.com".parse().expect("header"));
+        assert_eq!(
+            consumer_guard(&headers, &good, &allowed),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.clear();
+        headers.insert(HOST, "example.com:443".parse().expect("header"));
+        assert_eq!(consumer_guard(&headers, &good, &allowed), Ok(()));
     }
 
     #[test]
