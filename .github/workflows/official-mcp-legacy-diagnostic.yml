@@ -1,0 +1,146 @@
+name: Official MCP legacy diagnostic qualification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/official-mcp-legacy-diagnostic.yml'
+      - 'scripts/prepare_official_diagnostic_fixture.py'
+      - 'scripts/official_conformance_paths.py'
+      - 'scripts/official-conformance-source.sha256'
+      - 'scripts/official-conformance-sdk-source.txt'
+      - 'scripts/check_official_legacy_diagnostic_reports.py'
+      - 'docs/official-mcp-legacy-diagnostic.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-mcp-legacy-diagnostic::${{ github.event_name }}::${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  official-diagnostic:
+    name: Frozen legacy server requirement set
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout toolkit
+        # actions/checkout v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Checkout pinned public SDK diagnostic fixture
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sednalabs/rust-sdk
+          ref: 2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7
+          path: .official-diagnostic-sdk
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.100.0
+
+      - name: Build disposable toolkit-composed diagnostic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/official-legacy-diagnostic-fixture"
+          result="$RUNNER_TEMP/official-legacy-diagnostic-results"
+          mkdir -p "$fixture" "$result"
+          test "$(git -C .official-diagnostic-sdk rev-parse HEAD)" = 2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7
+          git rev-parse HEAD > "$result/toolkit-source.txt"
+          git -C .official-diagnostic-sdk rev-parse HEAD > "$result/sdk-source.txt"
+          git archive HEAD | tar -x -C "$fixture"
+          cp "$fixture/Cargo.lock" "$result/original-Cargo.lock"
+          cp .official-diagnostic-sdk/conformance/src/bin/server.rs "$fixture/upstream-diagnostic-server.rs"
+          (
+            cd "$fixture"
+            python3 "$GITHUB_WORKSPACE/scripts/prepare_official_diagnostic_fixture.py" generate
+          ) > "$result/generated-source.txt"
+          export CARGO_TARGET_DIR="$fixture/target"
+          (
+            cd "$fixture"
+            cargo build -p mcp-toolkit-server \
+              --features http,rmcp/request-state,rmcp/elicitation,rmcp/client \
+              --example official_diagnostic_server
+          )
+          cp "$fixture/Cargo.lock" "$result/resolved-Cargo.lock"
+          (
+            cd "$result"
+            python3 "$GITHUB_WORKSPACE/scripts/prepare_official_diagnostic_fixture.py" verify-lock
+          ) > "$result/lock-verification.json"
+          git diff --exit-code -- Cargo.toml Cargo.lock crates
+
+      - name: Checkout pinned official referee
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: modelcontextprotocol/conformance
+          ref: 42652fa94e5797dab97380c765564ecb2d4ccbbe
+          path: .official-diagnostic-referee
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build pinned referee
+        working-directory: .official-diagnostic-referee
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 42652fa94e5797dab97380c765564ecb2d4ccbbe
+          npm ci
+          npm run build
+
+      - name: Run frozen legacy server requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/official-legacy-diagnostic-results"
+          git -C .official-diagnostic-referee rev-parse HEAD > "$result/referee-source.txt"
+          cp .official-diagnostic-referee/requirements/2025-11-25.yaml "$result/requirements.yaml"
+          "$RUNNER_TEMP/official-legacy-diagnostic-fixture/target/debug/examples/official_diagnostic_server" \
+            > "$result/server.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 50); do
+            kill -0 "$server_pid"
+            if curl --fail --silent --max-time 1 http://127.0.0.1:38472/health >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+          test "$ready" = 1
+          referee_exit=0
+          node .official-diagnostic-referee/dist/index.js server \
+            --url http://127.0.0.1:38472/mcp \
+            --requirements 2025-11-25 --timeout 30000 \
+            --output-dir "$result/reports" || referee_exit=$?
+          echo "$referee_exit" > "$result/referee-exit.txt"
+          report_exit=0
+          (
+            cd "$result"
+            python3 "$GITHUB_WORKSPACE/scripts/check_official_legacy_diagnostic_reports.py"
+          ) > "$result/summary.json" || report_exit=$?
+          cat "$result/summary.json"
+          test "$referee_exit" = 0 && test "$report_exit" = 0
+
+      - name: Upload synthetic diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: official-mcp-legacy-diagnostic
+          path: ${{ runner.temp }}/official-legacy-diagnostic-results/
+          if-no-files-found: warn
+          retention-days: 7
