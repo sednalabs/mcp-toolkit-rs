@@ -34,6 +34,7 @@ jobs:
           cargo test --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib guarded_otlp -- --nocapture
           cargo clippy --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib --tests -- -D warnings
           cargo tree --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --edges features -i reqwest
+          cargo tree --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --edges features -i rustls@0.23.46
           git diff --exit-code -- Cargo.lock
       - name: Native lock receipt
         if: always()

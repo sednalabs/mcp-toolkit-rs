@@ -51,6 +51,6 @@ tracing-opentelemetry = { version = "0.33", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry"] }
 
 [dev-dependencies]
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 tempfile = "=3.27.0"
 trybuild = "1"
