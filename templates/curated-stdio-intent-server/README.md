@@ -108,6 +108,8 @@ service-specific incoming frame limit without replacing the toolkit's stdio
 startup path. The template exposes this as
 `EXAMPLE_MCP_STDIO_MAX_LINE_BYTES` (a positive byte count including the final
 LF). Leave it unset to retain the pinned RMCP default. Over-limit input is
-discarded through its next LF without a request response; subsequent valid
-requests still work. The setting neither limits outgoing response size nor
+discarded through its next LF; subsequent valid requests still work.
+RMCP may return a generic JSON-RPC Invalid Request error (`-32600`) if the
+request ID is safely recoverable from a bounded prefix. Uncorrelatable
+oversized requests are discarded silently. The setting neither limits outgoing response size nor
 replaces authorization, transport access control, or tool input validation.
