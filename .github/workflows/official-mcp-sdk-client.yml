@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/official-mcp-sdk-client.yml'
       - 'scripts/check_official_sdk_client_reports.py'
+      - 'scripts/test_official_sdk_client_reports.py'
       - 'docs/official-mcp-sdk-client.md'
   workflow_dispatch:
 
@@ -27,6 +28,9 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Test exact scenario report selection
+        run: python3 -m unittest discover -s scripts -p test_official_sdk_client_reports.py
 
       - name: Checkout exact public SDK qualification candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
