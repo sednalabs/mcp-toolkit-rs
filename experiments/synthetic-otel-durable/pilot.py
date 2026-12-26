@@ -212,8 +212,19 @@ def batch_payload(records):
                             "scopeLogs":[{"scope":pilot.scope(),"logRecords":records}]}]}
 
 
+def require_local_daemon():
+    # No client override; private bridge addresses and bind mounts are only
+    # meaningful on this disposable host. Reject before any Docker operation.
+    require(not os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONTEXT"),
+            "Docker endpoint overrides are not admitted")
+    require(docker("context", "show") == "default", "default local Docker context required")
+    endpoint = docker("context", "inspect", "default", "--format", "{{.Endpoints.docker.Host}}")
+    require(endpoint == "unix:///var/run/docker.sock", "local Docker Unix socket required")
+
+
 def main():
     global TMP
+    require_local_daemon()
     TMP = Path(tempfile.mkdtemp(prefix="synthetic-durable-")).resolve()
     TMP.chmod(0o700)
     backend_image = pilot.pinned_image(OO)
@@ -385,8 +396,8 @@ def main():
         require(sum_metric(failure_metrics,"send_failed")>0,"retry expiry not observable")
     finally:
         docker("unpause",bid)
-    # Allow retries/flushes to settle. Missing accepted IDs are deliberate loss
-    # in this tiny overflow/retry-expiry control, not hidden successful delivery.
+    # Allow retries/flushes to settle. Record accepted IDs missing within the
+    # bounded reconciliation window, not an unlimited future-delivery claim.
     time.sleep(5)
     final=reconcile(accepted, possible_extra=ids(over), timeout=5, require_all=False)
     actual={r["event_id"] for r in final}

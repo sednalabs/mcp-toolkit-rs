@@ -24,4 +24,12 @@ jobs:
       - name: Run synthetic-only durable fixture
         run: |
           python3 -m py_compile experiments/synthetic-otel-durable/pilot.py
+          # Refuse remote daemon overrides before any resource creation.
+          for setting in DOCKER_HOST=tcp://127.0.0.1:1 DOCKER_CONTEXT=not-admitted; do
+            if env "$setting" python3 experiments/synthetic-otel-durable/pilot.py > "$RUNNER_TEMP/durable-guard.txt" 2>&1; then
+              echo "unexpected Docker override acceptance" >&2
+              exit 1
+            fi
+            grep -F 'Docker endpoint overrides are not admitted' "$RUNNER_TEMP/durable-guard.txt"
+          done
           python3 experiments/synthetic-otel-durable/pilot.py
