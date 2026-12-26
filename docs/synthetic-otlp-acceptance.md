@@ -27,7 +27,7 @@ synthetic_otlp_acceptance outage 000000000003 16 synthetic.fixture fixture-confi
 The operator owns the restricted local fixture configuration (no actual
 configuration or credential is checked in). It is a JSON object containing
 exactly four nonempty strings: `origin` (explicit approved HTTPS origin),
-`ca_pem_path`, `identity_pem_path` (combined client PEM), `service_name` (synthetic-only label). Use regular private files, the dedicated
+`ca_pem_path`, `identity_pem_path` (combined client PEM), `service_name` (synthetic-only label). Use trusted caller-owned regular private files on a non-hostile filesystem, the dedicated
 fixture CA and only a fixture certificate. The example rejects labels not
 starting with `synthetic`; the receiver's own exact identity and typed field
 policy still applies. Use the same synthetic tool label in every mode and register it in the receiver fixture's exact allowlist.

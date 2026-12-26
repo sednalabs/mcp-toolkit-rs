@@ -4,11 +4,12 @@
 use mcp_toolkit_observability::guarded_otlp::{GuardedOtlpExporters, GuardedOtlpLimits};
 use mcp_toolkit_observability::invocation_facts::{
     CacheDisposition, Invocation, InvocationContext, InvocationOutcome, InvocationRole,
-    RequestCorrelationId, ToolLabelRegistry, TransportMode,
+    ToolLabelRegistry,
 };
 use mcp_toolkit_observability::private_otel_sink::{
     PrivateOtelConfig, PrivateOtelRuntime, QueueDisposition,
 };
+use mcp_toolkit_observability::{RequestCorrelationId, TransportMode};
 use opentelemetry_sdk::metrics::Temporality;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -24,6 +25,13 @@ const MAX_PEM_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 64;
 
 fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
+    // Caller-owned private regular fixture files, not hostile filesystem paths.
+    if !std::fs::metadata(path)
+        .map_err(|_| "fixture input unavailable")?
+        .is_file()
+    {
+        return Err("fixture input must be a regular file");
+    }
     let file = File::open(path).map_err(|_| "fixture input unavailable")?;
     if !file
         .metadata()
@@ -44,7 +52,7 @@ fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
 
 fn synthetic_label(label: &str) -> bool {
     label.starts_with("synthetic")
-        && label.len() <= 64
+        && label.len() <= 48
         && label
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
