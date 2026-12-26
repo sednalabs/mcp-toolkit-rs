@@ -164,6 +164,7 @@ pub fn validate_host_header(
 /// Validates a request Host header against hostname or `host:port` allowlist entries.
 ///
 /// This mirrors rmcp Streamable HTTP host allowlist semantics:
+/// * exactly one well-formed Host header is required, including a representable numeric port if supplied,
 /// * an empty allowlist permits all well-formed Host headers,
 /// * a bare hostname permits any port for that host,
 /// * a `host:port` entry permits only that exact port.
@@ -176,6 +177,7 @@ pub fn validate_host_authority_header(
 
 /// Validates a request authority from `Host` or, when `Host` is absent, from the URI.
 ///
+/// Duplicate Host headers and invalid explicit ports are rejected.
 /// This preserves rmcp Streamable HTTP host validation behavior for HTTP/2 and
 /// nested-router call paths where `Host` may be represented as `:authority`.
 pub fn validate_request_authority(
@@ -336,7 +338,31 @@ fn browser_origin_is_allowed(origin: &BrowserOrigin, allowed_origins: &[String])
 
 fn parse_host_authority(header: &str) -> Option<HostAuthority> {
     let authority = http::uri::Authority::try_from(header.trim()).ok()?;
-    Some(normalize_authority(authority.host(), authority.port_u16()))
+    checked_authority(&authority)
+}
+
+// http::uri::Authority::port_u16() returns None for both an absent port
+// and an explicitly unrepresentable port. Keep those cases distinct so an
+// invalid port cannot acquire the semantics of a portless allowlist entry.
+fn checked_authority(authority: &http::uri::Authority) -> Option<HostAuthority> {
+    // Host and Origin contain no userinfo. Authority::host() drops it,
+    // so validate the raw authority instead of silently normalizing it away.
+    let raw = authority.as_str();
+    if raw.contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let suffix = raw.strip_prefix(host)?;
+    let port = if suffix.is_empty() {
+        None
+    } else {
+        let digits = suffix.strip_prefix(':')?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(digits.parse::<u16>().ok()?)
+    };
+    Some(normalize_authority(host, port))
 }
 
 fn parse_browser_origin(origin: &str) -> Option<BrowserOrigin> {
@@ -354,10 +380,11 @@ fn parse_browser_origin(origin: &str) -> Option<BrowserOrigin> {
             return None;
         }
     }
-    uri.authority().map(|authority| BrowserOrigin::Tuple {
+    let authority = checked_authority(uri.authority()?)?;
+    Some(BrowserOrigin::Tuple {
         scheme,
-        host: normalize_authority_host(authority.host()),
-        port: authority.port_u16(),
+        host: authority.host,
+        port: authority.port,
     })
 }
 
@@ -376,23 +403,27 @@ fn parse_origin_authority(origin: &str) -> Option<HostAuthority> {
             return None;
         }
     }
-    uri.authority()
-        .map(|authority| normalize_authority(authority.host(), authority.port_u16()))
+    checked_authority(uri.authority()?)
 }
 
 fn request_authority(
     uri: Option<&Uri>,
     headers: &HeaderMap,
 ) -> Result<HostAuthority, HostValidationError> {
-    if let Some(host_header) = headers.get(HOST) {
+    let mut hosts = headers.get_all(HOST).iter();
+    if let Some(host_header) = hosts.next() {
+        if hosts.next().is_some() {
+            return Err(HostValidationError::InvalidHost);
+        }
         let host_header = host_header
             .to_str()
             .map_err(|_| HostValidationError::InvalidHost)?;
         return parse_host_authority(host_header).ok_or(HostValidationError::InvalidHost);
     }
-    uri.and_then(Uri::authority)
-        .map(|authority| normalize_authority(authority.host(), authority.port_u16()))
-        .ok_or(HostValidationError::MissingHost)
+    let authority = uri
+        .and_then(Uri::authority)
+        .ok_or(HostValidationError::MissingHost)?;
+    checked_authority(authority).ok_or(HostValidationError::InvalidHost)
 }
 
 fn parse_allowed_authority(allowed: &str) -> Option<HostAuthority> {
@@ -400,8 +431,13 @@ fn parse_allowed_authority(allowed: &str) -> Option<HostAuthority> {
     if allowed.is_empty() {
         return None;
     }
+    // Bare IPv6 is a supported allowlist spelling, but not a valid
+    // unbracketed HTTP Host header.
+    if allowed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(normalize_authority(allowed, None));
+    }
     if let Ok(authority) = http::uri::Authority::try_from(allowed) {
-        return Some(normalize_authority(authority.host(), authority.port_u16()));
+        return checked_authority(&authority);
     }
     Some(normalize_authority(allowed, None))
 }
@@ -436,7 +472,7 @@ mod tests {
     use super::{
         base_url, parse_host_header, validate_host_authority_header, validate_host_header,
         validate_origin_header, validate_origin_header_against_allowed_origins,
-        HostValidationError,
+        validate_request_authority, HostValidationError,
     };
     use std::collections::HashSet;
 
@@ -521,6 +557,175 @@ mod tests {
         let parsed = validate_host_authority_header(&headers, &[]).expect("allowed host");
         assert_eq!(parsed.host, "example.com");
         assert_eq!(parsed.port, Some(8081));
+    }
+
+    #[test]
+    fn authority_rejects_duplicate_host_even_with_uri_or_empty_allowlist() {
+        let mut headers = HeaderMap::new();
+        headers.append(HOST, "example.com".parse().expect("header"));
+        headers.append(HOST, "example.com".parse().expect("header"));
+        let uri: http::Uri = "https://example.com/mcp".parse().expect("URI");
+        assert_eq!(
+            validate_host_authority_header(&headers, &[]),
+            Err(HostValidationError::InvalidHost)
+        );
+        assert_eq!(
+            validate_request_authority(Some(&uri), &headers, &["example.com".into()]),
+            Err(HostValidationError::InvalidHost)
+        );
+    }
+
+    #[test]
+    fn authority_distinguishes_invalid_explicit_ports_from_absent_ports() {
+        // Native http::uri::Authority admits these spellings but its
+        // port_u16() discards the invalid explicit port.
+        let authority: http::uri::Authority = "example.com:65536".parse().expect("authority");
+        assert_eq!(authority.port_u16(), None);
+
+        let mut headers = HeaderMap::new();
+        for raw in [
+            "example.com:65536",
+            "example.com:",
+            "example.com:invalid",
+            "[::1]:65536",
+        ] {
+            headers.insert(HOST, raw.parse().expect("header"));
+            assert_eq!(
+                validate_host_authority_header(&headers, &[]),
+                Err(HostValidationError::InvalidHost),
+                "{raw}"
+            );
+            assert_eq!(
+                validate_host_authority_header(&headers, &["example.com".into(), "::1".into()]),
+                Err(HostValidationError::InvalidHost),
+                "{raw}"
+            );
+        }
+        headers.insert(HOST, "example.com".parse().expect("header"));
+        for allowed in ["example.com:65536", "example.com:", "example.com:invalid"] {
+            assert_eq!(
+                validate_host_authority_header(&headers, &[allowed.into()]),
+                Err(HostValidationError::NotAllowed)
+            );
+        }
+        headers.clear();
+        for raw in ["https://example.com:65536/mcp", "https://example.com:/mcp"] {
+            let uri: http::Uri = raw.parse().expect("URI");
+            assert_eq!(
+                validate_request_authority(Some(&uri), &headers, &[]),
+                Err(HostValidationError::InvalidHost)
+            );
+        }
+    }
+
+    #[test]
+    fn authority_preserves_valid_dns_ipv6_and_uri_fallback() {
+        let mut headers = HeaderMap::new();
+        for (raw, allowed, port) in [
+            ("EXAMPLE.com", "example.com", None),
+            ("example.com:00080", "example.com:80", Some(80)),
+            ("example.com:65535", "example.com", Some(65535)),
+            ("[::1]", "::1", None),
+            ("[::1]:80", "::1", Some(80)),
+            ("[::1]:80", "[::1]:80", Some(80)),
+        ] {
+            headers.insert(HOST, raw.parse().expect("header"));
+            assert_eq!(
+                validate_host_authority_header(&headers, &[allowed.into()])
+                    .expect("allowed authority")
+                    .port,
+                port
+            );
+        }
+        headers.clear();
+        let uri: http::Uri = "https://example.com:443/mcp".parse().expect("URI");
+        assert_eq!(
+            validate_request_authority(Some(&uri), &headers, &["example.com:443".into()])
+                .expect("URI fallback")
+                .port,
+            Some(443)
+        );
+        assert_eq!(
+            validate_host_authority_header(&headers, &[]),
+            Err(HostValidationError::MissingHost)
+        );
+    }
+
+    #[test]
+    fn origin_explicit_invalid_port_never_matches_portless_allowlist() {
+        let mut headers = HeaderMap::new();
+        for raw in [
+            "https://example.com:65536",
+            "https://example.com:",
+            "https://example.com:invalid",
+        ] {
+            headers.insert(ORIGIN, raw.parse().expect("origin"));
+            assert_eq!(
+                validate_origin_header(&headers, &["example.com".into()]),
+                Err(HostValidationError::InvalidOrigin)
+            );
+            assert_eq!(
+                validate_origin_header_against_allowed_origins(
+                    &headers,
+                    &["https://example.com".into()]
+                ),
+                Err(HostValidationError::InvalidOrigin)
+            );
+        }
+        headers.insert(ORIGIN, "https://example.com".parse().expect("origin"));
+        for allowed in [
+            "https://example.com:65536",
+            "https://example.com:",
+            "https://example.com:invalid",
+        ] {
+            assert_eq!(
+                validate_origin_header_against_allowed_origins(&headers, &[allowed.into()]),
+                Err(HostValidationError::OriginNotAllowed)
+            );
+        }
+        headers.clear();
+        assert!(validate_origin_header_against_allowed_origins(
+            &headers,
+            &["https://example.com".into()]
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn authority_rejects_userinfo_instead_of_stripping_it() {
+        // The underlying URI parser accepts userinfo and returns just the host;
+        // Host/Origin validation must not inherit that normalization.
+        let authority: http::uri::Authority = "user@example.com".parse().expect("authority");
+        assert_eq!(authority.host(), "example.com");
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "user@example.com".parse().expect("header"));
+        assert_eq!(
+            validate_host_authority_header(&headers, &["example.com".into()]),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.insert(HOST, "example.com".parse().expect("header"));
+        assert_eq!(
+            validate_host_authority_header(&headers, &["user@example.com".into()]),
+            Err(HostValidationError::NotAllowed)
+        );
+        headers.clear();
+        let uri: http::Uri = "https://user@example.com/mcp".parse().expect("URI");
+        assert_eq!(
+            validate_request_authority(Some(&uri), &headers, &["example.com".into()]),
+            Err(HostValidationError::InvalidHost)
+        );
+        headers.insert(ORIGIN, "https://user@example.com".parse().expect("origin"));
+        assert_eq!(
+            validate_origin_header(&headers, &["example.com".into()]),
+            Err(HostValidationError::InvalidOrigin)
+        );
+        assert_eq!(
+            validate_origin_header_against_allowed_origins(
+                &headers,
+                &["https://example.com".into()]
+            ),
+            Err(HostValidationError::InvalidOrigin)
+        );
     }
 
     #[test]
