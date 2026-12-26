@@ -509,9 +509,9 @@ mod native_tls {
         assert_eq!(reqs.iter().filter(|r| r.path == "/v1/logs").count(), 2);
         assert!(reqs.iter().any(|r| r.path == "/v1/metrics"));
         for r in reqs.iter() {
-            assert!(!r.headers.iter().any(|(k, _)| matches!(
+            assert!(r.headers.iter().all(|(k, _)| matches!(
                 k.as_str(),
-                "authorization" | "cookie" | "proxy-authorization" | "content-encoding" | "referer"
+                "host" | "content-type" | "content-length" | "accept" | "connection"
             )));
             assert!(r
                 .headers
@@ -660,7 +660,7 @@ mod native_tls {
         let server = Server::start(
             &p,
             Reply::Chunked {
-                chunks: vec![vec![0]; 12],
+                chunks: vec![vec![0]; 24],
                 delay: Duration::from_millis(100),
             },
         );
@@ -678,6 +678,10 @@ mod native_tls {
         );
         assert_eq!(server.count(), 1);
         finish(ex);
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "worker shutdown outlasted the bounded slow-body request"
+        );
     }
 
     #[test]
@@ -773,7 +777,11 @@ mod native_tls {
     #[test]
     fn ambient_config_and_proxy_in_isolated_child() {
         for key in AMBIENT_KEYS {
-            let status = Command::new(std::env::current_exe().unwrap())
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            for name in AMBIENT_KEYS {
+                child.env_remove(name);
+            }
+            let status = child
                 .args([
                     "--exact",
                     "guarded_otlp::tests::native_tls::ambient_config_child",
@@ -787,7 +795,11 @@ mod native_tls {
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
         let addr = format!("http://{}", proxy.local_addr().unwrap());
-        let status = Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for name in AMBIENT_KEYS {
+            child.env_remove(name);
+        }
+        let status = child
             .args([
                 "--exact",
                 "guarded_otlp::tests::native_tls::ambient_proxy_child",

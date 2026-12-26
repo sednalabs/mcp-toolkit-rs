@@ -19,9 +19,14 @@ jobs:
         run: |
           cargo fmt --check
           openssl version
-          cargo test -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib guarded_otlp -- --nocapture
+          cargo test --locked -p mcp-toolkit-observability --no-default-features --lib invocation_facts
+          cargo test --locked -p mcp-toolkit-observability --no-default-features --features otel-export --lib private_otel_sink
+          cargo test --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib guarded_otlp -- --nocapture
+          cargo clippy --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib --tests -- -D warnings
+          cargo tree --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --edges features -i reqwest
+          git diff --exit-code -- Cargo.lock
       - name: Native lock receipt
         if: always()
         run: |
           git hash-object Cargo.lock
-          git diff -- Cargo.lock
+          git diff --exit-code -- Cargo.lock
