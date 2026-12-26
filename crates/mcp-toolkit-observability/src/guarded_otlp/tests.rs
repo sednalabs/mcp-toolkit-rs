@@ -376,7 +376,8 @@ mod native_tls {
             let config = pki.server.clone();
             let worker = thread::spawn(move || {
                 while !s.load(Ordering::Acquire) {
-                    match listener.accept() {
+                    let accepted = listener.accept();
+                    match accepted {
                         Ok((socket, _)) => {
                             a.fetch_add(1, Ordering::Relaxed);
                             socket
