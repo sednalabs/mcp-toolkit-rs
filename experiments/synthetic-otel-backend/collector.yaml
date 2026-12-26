@@ -1,0 +1,68 @@
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+processors:
+  transform/allowlist:
+    error_mode: propagate
+    log_statements:
+      - keep_keys(resource.attributes, ["service.name"])
+      - keep_keys(scope.attributes, [])
+      - keep_keys(log.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool_label", "outcome", "cache", "duration_ms", "attempts_started", "attempt_ordinal"])
+      - set(log.body, "synthetic_tool_fact")
+    trace_statements:
+      - keep_keys(resource.attributes, ["service.name"])
+      - keep_keys(scope.attributes, [])
+      - keep_keys(span.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool_label", "outcome", "attempt_ordinal"])
+    metric_statements:
+      - keep_keys(resource.attributes, ["service.name"])
+      - keep_keys(scope.attributes, [])
+      - keep_keys(datapoint.attributes, ["role", "transport", "operation", "tool_label", "outcome"])
+  batch:
+    timeout: 100ms
+    send_batch_size: 256
+    send_batch_max_size: 256
+exporters:
+  otlp_http/logs:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:PILOT_OTLP_AUTH}"
+      stream-name: synthetic_tool_events
+    timeout: 2s
+    sending_queue:
+      enabled: true
+      queue_size: 128
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 2s
+      max_elapsed_time: 30s
+  otlp_http/traces:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:PILOT_OTLP_AUTH}"
+      stream-name: synthetic_tool_traces
+    timeout: 2s
+  otlp_http/metrics:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:PILOT_OTLP_AUTH}"
+    timeout: 2s
+service:
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [transform/allowlist, batch]
+      exporters: [otlp_http/logs]
+    traces:
+      receivers: [otlp]
+      processors: [transform/allowlist, batch]
+      exporters: [otlp_http/traces]
+    metrics:
+      receivers: [otlp]
+      processors: [transform/allowlist, batch]
+      exporters: [otlp_http/metrics]
