@@ -1,0 +1,27 @@
+name: synthetic-otel-durable-pilot
+
+on:
+  push:
+    branches: ['experiment/synthetic-otel-durable']
+    paths:
+      - experiments/synthetic-otel-durable/**
+      - .github/workflows/synthetic-otel-durable-pilot.yml
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    name: Disposable synthetic mTLS and persistent queue qualification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run synthetic-only durable fixture
+        run: |
+          python3 -m py_compile experiments/synthetic-otel-durable/pilot.py
+          python3 experiments/synthetic-otel-durable/pilot.py

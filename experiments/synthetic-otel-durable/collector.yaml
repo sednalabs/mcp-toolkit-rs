@@ -1,0 +1,179 @@
+# Synthetic-only mTLS + persistent queue qualification. Never real producer data.
+extensions:
+  file_storage/queue:
+    directory: /var/lib/otelcol/queue
+    timeout: 5s
+    fsync: true
+    max_size: 536870912
+    create_directory: false
+    recreate: false
+  health_check:
+    endpoint: 0.0.0.0:13133
+    path: /healthz
+
+receivers:
+  otlp/admitted:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 1048576
+        tls:
+          cert_file: /run/telemetry-tls/server.crt
+          key_file: /run/telemetry-tls/server.key
+          client_ca_file: /run/telemetry-tls/admitted-producer-ca.crt
+          min_version: "1.2"
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 384
+    spike_limit_mib: 64
+  # Secondary fail-closed value controls; source validator remains mandatory.
+  # The initial profile admits logical and physical attempt facts, not descriptors.
+  filter/typed:
+    error_mode: propagate
+    log_conditions:
+      - 'log.attributes["schema_version"] != 1'
+      - 'not IsMatch(log.attributes["event_id"], "^[A-Za-z0-9_.:-]{1,128}$")'
+      - 'not IsMatch(log.attributes["request_id"], "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")'
+      - 'not IsMatch(log.attributes["fact_kind"], "^(logical|attempt)$")'
+      - 'not IsMatch(log.attributes["role"], "^(server|client)$")'
+      - 'not IsMatch(log.attributes["transport"], "^(streamable_http|sse|stdio|other)$")'
+      - 'not IsMatch(log.attributes["operation"], "^(tool_call|tools_list|tools_discover|code_mode|other)$")'
+      - 'not IsMatch(log.attributes["outcome"], "^(success|tool_error|protocol_error|denied|timeout|cancelled|dependency_error|internal_error|input_required|accepted)$")'
+      - 'not IsMatch(log.attributes["tool"], "^(pilot_alpha|pilot_beta|_OTHER)$")'
+    trace_conditions:
+      - 'span.attributes["schema_version"] != 1'
+      - 'not IsMatch(span.attributes["event_id"], "^[A-Za-z0-9_.:-]{1,128}$")'
+      - 'not IsMatch(span.attributes["request_id"], "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")'
+      - 'not IsMatch(span.attributes["fact_kind"], "^(logical|attempt)$")'
+      - 'not IsMatch(span.attributes["role"], "^(server|client)$")'
+      - 'not IsMatch(span.attributes["transport"], "^(streamable_http|sse|stdio|other)$")'
+      - 'not IsMatch(span.attributes["operation"], "^(tool_call|tools_list|tools_discover|code_mode|other)$")'
+      - 'not IsMatch(span.attributes["outcome"], "^(success|tool_error|protocol_error|denied|timeout|cancelled|dependency_error|internal_error|input_required|accepted)$")'
+      - 'not IsMatch(span.attributes["tool"], "^(pilot_alpha|pilot_beta|_OTHER)$")'
+    metric_conditions:
+      - 'not IsMatch(metric.name, "^synthetic_tool_attempts$")'
+      - 'not IsMatch(datapoint.attributes["role"], "^(server|client)$")'
+      - 'not IsMatch(datapoint.attributes["transport"], "^(streamable_http|sse|stdio|other)$")'
+      - 'not IsMatch(datapoint.attributes["operation"], "^(tool_call|tools_list|tools_discover|code_mode|other)$")'
+      - 'not IsMatch(datapoint.attributes["outcome"], "^(success|tool_error|protocol_error|denied|timeout|cancelled|dependency_error|internal_error|input_required|accepted)$")'
+      - 'not IsMatch(datapoint.attributes["tool"], "^(pilot_alpha|pilot_beta|_OTHER)$")'
+
+  transform/allowlist:
+    error_mode: propagate
+    log_statements:
+      - keep_keys(resource.attributes, [])
+      - set(resource.attributes["service.name"], "${env:TELEMETRY_ADMITTED_SERVICE}")
+      - keep_keys(scope.attributes, [])
+      - set(scope.name, "mcp-toolkit-typed")
+      - set(scope.version, "1")
+      - keep_keys(log.attributes, ["schema_version", "event_id", "request_id", "parent_id", "fact_kind", "role", "transport", "operation", "tool", "outcome", "cache", "duration_ms", "attempts_started", "attempt_ordinal"])
+      - set(log.body, "synthetic_tool_fact")
+      - set(log.event_name, "synthetic_tool_fact")
+      - set(log.severity_text, "")
+    trace_statements:
+      - keep_keys(resource.attributes, [])
+      - set(resource.attributes["service.name"], "${env:TELEMETRY_ADMITTED_SERVICE}")
+      - keep_keys(scope.attributes, [])
+      - set(scope.name, "mcp-toolkit-typed")
+      - set(scope.version, "1")
+      - keep_keys(span.attributes, ["schema_version", "event_id", "request_id", "parent_id", "fact_kind", "role", "transport", "operation", "tool", "outcome", "attempt_ordinal"])
+      - set(span.name, span.attributes["fact_kind"])
+      - set(span.status.message, "")
+      - set(span.trace_state, "")
+    metric_statements:
+      - keep_keys(resource.attributes, [])
+      - set(resource.attributes["service.name"], "${env:TELEMETRY_ADMITTED_SERVICE}")
+      - keep_keys(scope.attributes, [])
+      - set(scope.name, "mcp-toolkit-typed")
+      - set(scope.version, "1")
+      - keep_keys(datapoint.attributes, ["role", "transport", "operation", "tool", "outcome"])
+      - set(metric.description, "")
+
+# No pre-queue batch processor: accepted receiver records must reach the
+# fsync-enabled persistent exporter queue, not merely a volatile batch buffer.
+exporters:
+  otlp_http/logs:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:TELEMETRY_BACKEND_AUTH}"
+      stream-name: synthetic_tool_events
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 134217728
+      num_consumers: 2
+      block_on_overflow: false
+      wait_for_result: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 30m
+  otlp_http/traces:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:TELEMETRY_BACKEND_AUTH}"
+      stream-name: synthetic_tool_traces
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 67108864
+      num_consumers: 1
+      block_on_overflow: false
+      wait_for_result: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 30m
+  otlp_http/metrics:
+    endpoint: http://openobserve:5080/api/default
+    headers:
+      Authorization: "${env:TELEMETRY_BACKEND_AUTH}"
+    timeout: 5s
+    sending_queue:
+      enabled: true
+      storage: file_storage/queue
+      sizer: bytes
+      queue_size: 33554432
+      num_consumers: 1
+      block_on_overflow: false
+      wait_for_result: false
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 30m
+
+service:
+  extensions: [file_storage/queue, health_check]
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    logs:
+      receivers: [otlp/admitted]
+      processors: [memory_limiter, filter/typed, transform/allowlist]
+      exporters: [otlp_http/logs]
+    traces:
+      receivers: [otlp/admitted]
+      processors: [memory_limiter, filter/typed, transform/allowlist]
+      exporters: [otlp_http/traces]
+    metrics:
+      receivers: [otlp/admitted]
+      processors: [memory_limiter, filter/typed, transform/allowlist]
+      exporters: [otlp_http/metrics]
