@@ -1,11 +1,11 @@
 name: synthetic-otel-backend-pilot
 
 on:
-  push:
-    branches: ['experiment/synthetic-otel-backend']
+  pull_request:
     paths:
       - experiments/synthetic-otel-backend/**
       - .github/workflows/synthetic-otel-backend-pilot.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
