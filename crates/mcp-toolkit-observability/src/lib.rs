@@ -26,6 +26,7 @@
 //! ## References
 //! * **DESIGN**: `docs/design/telemetry-standards.md`
 
+pub mod invocation_facts;
 pub mod logging;
 pub mod metrics_facade;
 pub mod otel_export;
