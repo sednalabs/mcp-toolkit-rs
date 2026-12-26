@@ -938,6 +938,9 @@ impl OpenAiToolSearchResponse {
         &self,
         groups: &[AtomicDiscoveryGroup],
     ) -> Result<Value, InvalidAtomicDiscoveryGroup> {
+        if groups.is_empty() {
+            return Ok(self.to_compact_value());
+        }
         let groups = self.validate_atomic_groups(groups)?;
         let mut projection = self.compact_projection_with_groups(&groups);
         projection.retain_complete_atomic_groups(&groups);
@@ -1158,6 +1161,9 @@ impl RankedOpenAiToolSearchResponse {
         &self,
         groups: &[AtomicDiscoveryGroup],
     ) -> Result<Value, InvalidAtomicDiscoveryGroup> {
+        if groups.is_empty() {
+            return Ok(self.to_compact_value());
+        }
         let groups = self.response.validate_atomic_groups(groups)?;
         let mut projection = self.response.compact_projection_with_groups(&groups);
         projection.retain_complete_atomic_groups(&groups);
@@ -1171,6 +1177,9 @@ impl RankedOpenAiToolSearchResponse {
             summary.returned_count = projection.response.results.len();
             if projection.inventory_truncated {
                 summary.truncated = true;
+                if projection.truncation_reasons.iter().any(|reason| reason == "atomic_group_omitted") {
+                    push_unique_reason(&mut summary.truncation_reasons, "atomic_group_omitted");
+                }
                 push_unique_reason(&mut summary.truncation_reasons, "compact_response_bytes");
             }
             let value = with_match_summary(projection.to_value(), &summary);
@@ -6199,6 +6208,53 @@ mod tests {
         assert_eq!(output["match_summary"]["returned_count"], json!(0));
         assert_eq!(output["match_summary"]["truncated"], json!(true));
         assert!(serde_json::to_vec(&output).unwrap().len() <= RANKED_SEARCH_COMPACT_MAX_BYTES);
+    }
+
+    #[test]
+    fn disjoint_atomic_groups_do_not_leave_partial_members_at_entry_cap() {
+        let source = ToolSearchResponse::find_tools(
+            None, None, None,
+            vec![atomic_fixture_tool("first.apply"), atomic_fixture_tool("second.apply")],
+        ).into_openai_response()
+            .with_companion_allowed_tools(["first.plan", "second.plan"])
+            .with_extra_results((0..33).map(|index| json!({"record":index})));
+        let groups = [
+            super::AtomicDiscoveryGroup {
+                tool_names: vec!["first.apply".into(), "first.plan".into()],
+                extra_result_indices: (0..31).collect(),
+            },
+            super::AtomicDiscoveryGroup {
+                tool_names: vec!["second.apply".into(), "second.plan".into()],
+                extra_result_indices: vec![31, 32],
+            },
+        ];
+        let output = source.to_compact_value_with_atomic_groups(&groups).unwrap();
+        assert_eq!(output["openai_allowed_tools"], json!(["first.apply", "first.plan"]));
+        let records = output["results"].as_array().unwrap();
+        assert_eq!(records.len(), 32);
+        assert!(records.contains(&json!({"record":30})));
+        assert!(!records.contains(&json!({"record":31})));
+        assert!(!records.contains(&json!({"record":32})));
+    }
+
+    #[test]
+    fn empty_atomic_declarations_delegate_to_legacy_at_all_budgets() {
+        for count in [0, 1, 12, 33] {
+            let source = RankedToolSearchResponse {
+                response: ToolSearchResponse::find_tools(
+                    None, None, None, vec![atomic_fixture_tool("records.apply")],
+                ),
+                match_summary: ToolSearchMatchSummary {
+                    total_matches: 1, returned_count: 1, result_limit: 20,
+                    truncated: false, truncation_reasons: Vec::new(),
+                    normalized_query_terms: Vec::new(), excluded_query_terms: Vec::new(),
+                    ignored_query_terms: Vec::new(),
+                },
+            }.into_openai_response()
+                .with_extra_results((0..count).map(|i| json!({"record":i,"data":"x".repeat(3500)})));
+            assert_eq!(source.to_compact_value_with_atomic_groups(&[]).unwrap(), source.to_compact_value());
+            assert_eq!(source.response.to_compact_value_with_atomic_groups(&[]).unwrap(), source.response.to_compact_value());
+        }
     }
 
     #[test]
