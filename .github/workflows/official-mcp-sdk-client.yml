@@ -1,0 +1,134 @@
+name: Official MCP SDK client qualification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/official-mcp-sdk-client.yml'
+      - 'scripts/check_official_sdk_client_reports.py'
+      - 'scripts/test_official_sdk_client_reports.py'
+      - 'docs/official-mcp-sdk-client.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-mcp-sdk-client::${{ github.event_name }}::${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sdk-client:
+    name: Frozen modern SDK client requirement set
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout toolkit
+        # actions/checkout v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Test exact scenario report selection
+        run: python3 -m unittest discover -s scripts -p test_official_sdk_client_reports.py
+
+      - name: Checkout exact public SDK qualification candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: sednalabs/rust-sdk
+          ref: 8e189709e96ebb8ff99b6ae776060aad98166b99
+          path: .sdk-client-candidate
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+        with:
+          toolchain: 1.100.0
+
+      - name: Build the SDK's unmodified official client fixture
+        working-directory: .sdk-client-candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/official-sdk-client-results"
+          mkdir -p "$result"
+          test "$(git rev-parse HEAD)" = 8e189709e96ebb8ff99b6ae776060aad98166b99
+          test "$(git hash-object conformance/src/bin/client.rs)" = cdc864c61b45fc36f55203a3790b17f279d1d615
+          git rev-parse HEAD > "$result/sdk-source.txt"
+          git hash-object conformance/src/bin/client.rs > "$result/client-fixture-blob.txt"
+          rustc --version > "$result/rust-version.txt"
+          # This upstream library does not commit a workspace lockfile.
+          # Resolve once, retain it, then build exactly that dependency graph.
+          cargo generate-lockfile
+          cp Cargo.lock "$result/sdk-Cargo.lock"
+          cargo build --locked -p mcp-conformance --bin conformance-client
+          cargo tree --locked -p mcp-conformance > "$result/sdk-dependency-tree.txt"
+          git diff --exit-code
+
+      - name: Checkout official referee
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: modelcontextprotocol/conformance
+          ref: 42652fa94e5797dab97380c765564ecb2d4ccbbe
+          path: .sdk-client-referee
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Build pinned referee
+        working-directory: .sdk-client-referee
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 42652fa94e5797dab97380c765564ecb2d4ccbbe
+          npm ci
+          npm run build
+
+      - name: Run frozen modern client requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/official-sdk-client-results"
+          git rev-parse HEAD > "$result/toolkit-source.txt"
+          git -C .sdk-client-referee rev-parse HEAD > "$result/referee-source.txt"
+          cp .sdk-client-referee/requirements/2026-07-28.yaml "$result/requirements.yaml"
+          referee_exit=0
+          node .sdk-client-referee/dist/index.js client \
+            --command "$GITHUB_WORKSPACE/.sdk-client-candidate/target/debug/conformance-client" \
+            --requirements 2026-07-28 --timeout 60000 \
+            --output-dir "$RUNNER_TEMP/sdk-client-raw-reports" || referee_exit=$?
+          echo "$referee_exit" > "$result/referee-exit.txt"
+          # Retain official checks, not raw client stdout/stderr. The fixture
+          # and mock auth endpoints are synthetic; never add real credentials.
+          python3 - "$RUNNER_TEMP/sdk-client-raw-reports" "$result/reports" <<'PY'
+          from pathlib import Path
+          from shutil import copyfile
+          import sys
+
+          source, target = map(Path, sys.argv[1:])
+          for path in source.rglob("checks.json"):
+              dest = target / path.relative_to(source)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              copyfile(path, dest)
+          PY
+          report_exit=0
+          python3 scripts/check_official_sdk_client_reports.py \
+            "$result/requirements.yaml" "$result/reports" \
+            > "$result/summary.json" || report_exit=$?
+          cat "$result/summary.json"
+          test "$referee_exit" = 0 && test "$report_exit" = 0
+
+      - name: Upload synthetic SDK client evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: official-mcp-sdk-client
+          path: ${{ runner.temp }}/official-sdk-client-results/
+          if-no-files-found: warn
+          retention-days: 7

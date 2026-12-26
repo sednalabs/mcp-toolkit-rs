@@ -8,6 +8,24 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
+// The stable 2026-07-28 CacheableResult schema defines a nonnegative
+// number, not an integer. Keep caller policy bounds separately.
+pub(crate) fn nonnegative_ttl_ms(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|ttl| ttl.is_finite() && *ttl >= 0.0)
+}
+
+fn ttl_within_max(value: &Value, max_ttl_ms: u64) -> bool {
+    if let Some(ttl) = value.as_u64() {
+        return ttl <= max_ttl_ms;
+    }
+    let Some(ttl) = nonnegative_ttl_ms(value) else {
+        return false;
+    };
+    // Compare an integer ceiling rather than round the integer policy limit
+    // to f64. Values at 2^64 are out of range even when max is u64::MAX.
+    ttl < u64::MAX as f64 && (ttl.ceil() as u64) <= max_ttl_ms
+}
+
 /// Expected cache policy for one current-protocol JSON-RPC result.
 #[derive(Debug, Clone)]
 pub struct CurrentCacheableResultContract {
@@ -90,10 +108,10 @@ impl CurrentCacheableResultContract {
         );
         let ttl = result
             .get("ttlMs")
-            .and_then(Value::as_u64)
-            .expect("cacheable result must expose nonnegative integer ttlMs");
+            .filter(|value| nonnegative_ttl_ms(value).is_some())
+            .expect("cacheable result must expose nonnegative numeric ttlMs");
         assert!(
-            ttl <= self.max_ttl_ms,
+            ttl_within_max(ttl, self.max_ttl_ms),
             "cacheable result TTL exceeds caller-defined maximum"
         );
         let scope = result
@@ -201,6 +219,48 @@ mod tests {
         let mut broken = valid();
         broken["result"]["ttlMs"] = json!(1.5);
         assert!(std::panic::catch_unwind(|| verify(&broken)).is_err());
+    }
+
+    #[test]
+    fn accepts_fractional_numeric_ttl_within_explicit_policy() {
+        for ttl in [json!(0.0), json!(0.25), json!(1.5), json!(2.0)] {
+            let mut payload = valid();
+            payload["result"]["ttlMs"] = ttl;
+            CurrentCacheableResultContract::new(json!(7))
+                .with_max_ttl_ms(2)
+                .assert_http_json_response(
+                    StatusCode::OK,
+                    &headers(),
+                    payload.to_string().as_bytes(),
+                );
+        }
+        let mut payload = valid();
+        payload["result"]["ttlMs"] = json!(2.25);
+        assert!(std::panic::catch_unwind(|| {
+            CurrentCacheableResultContract::new(json!(7))
+                .with_max_ttl_ms(2)
+                .assert_http_json_response(
+                    StatusCode::OK,
+                    &headers(),
+                    payload.to_string().as_bytes(),
+                )
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn ttl_policy_does_not_round_integer_maximum_up() {
+        let ttl = json!(9_007_199_254_740_994.0);
+        assert!(!super::ttl_within_max(&ttl, 9_007_199_254_740_993));
+        assert!(super::ttl_within_max(&ttl, 9_007_199_254_740_994));
+        assert!(super::ttl_within_max(&json!(u64::MAX), u64::MAX));
+        assert!(!super::ttl_within_max(
+            &json!(18_446_744_073_709_551_616.0),
+            u64::MAX,
+        ));
+        for invalid in [json!(-0.25), json!("1.5"), Value::Null] {
+            assert!(!super::ttl_within_max(&invalid, u64::MAX));
+        }
     }
 
     #[test]
