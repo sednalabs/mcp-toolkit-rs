@@ -5,7 +5,8 @@
 //! ## Ownership
 //! This module owns transport-neutral helpers for MCP operations that support
 //! `PaginatedRequestParams`, such as `tools/list`, `resources/list`,
-//! `resources/templates/list`, and `prompts/list`.
+//! `resources/templates/list`, and `prompts/list`. Complete collection and bounded
+//! incremental walking have separate receipt semantics.
 //!
 //! ## Non-ownership
 //! This module does not choose a product's page size, sort order, visibility
@@ -96,8 +97,12 @@ pub enum ListDrainError<E> {
 impl<E: fmt::Display> fmt::Display for ListDrainError<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyPageLimit => formatter.write_str("list page limit must be greater than zero"),
-            Self::EmptyItemLimit => formatter.write_str("list item limit must be greater than zero"),
+            Self::EmptyPageLimit => {
+                formatter.write_str("list page limit must be greater than zero")
+            }
+            Self::EmptyItemLimit => {
+                formatter.write_str("list item limit must be greater than zero")
+            }
             Self::Fetch(error) => write!(formatter, "list page fetch failed: {error}"),
             Self::RepeatedCursor(cursor) => {
                 write!(formatter, "list pagination repeated cursor {cursor:?}")
@@ -208,6 +213,169 @@ where
     Err(ListDrainError::PageLimitExceeded {
         max_pages: limits.max_pages,
     })
+}
+
+/// Successfully processed pages and items in one bounded incremental walk.
+///
+/// A completed callback is not proof of durable application, delivery, or
+/// acknowledgement. Callers define their own processing and replay semantics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageWalkProgress {
+    pub pages: usize,
+    pub items: usize,
+}
+
+/// An incremental walk either reaches the terminal page or pauses at a
+/// complete page boundary. A paused cursor is an opaque continuation, not a
+/// terminal checkpoint or evidence that subsequent source data was observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageWalkOutcome {
+    Completed(PageWalkProgress),
+    Paused {
+        progress: PageWalkProgress,
+        next_cursor: String,
+    },
+}
+
+/// Failures from a bounded incremental walk. Progress counts only earlier
+/// successful page callbacks; a failing callback may have partial side
+/// effects, which this transport-neutral helper cannot inspect or roll back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageWalkError<F, P> {
+    InvalidLimits,
+    Fetch {
+        error: F,
+        progress: PageWalkProgress,
+    },
+    Process {
+        error: P,
+        progress: PageWalkProgress,
+    },
+    RepeatedCursor {
+        cursor: String,
+        progress: PageWalkProgress,
+    },
+    ItemLimitExceeded {
+        max_items: usize,
+        observed_items: usize,
+        progress: PageWalkProgress,
+    },
+}
+
+impl<F: fmt::Display, P: fmt::Display> fmt::Display for PageWalkError<F, P> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimits => formatter.write_str("page and item limits must be positive"),
+            Self::Fetch { error, .. } => write!(formatter, "page fetch failed: {error}"),
+            Self::Process { error, .. } => write!(formatter, "page processing failed: {error}"),
+            Self::RepeatedCursor { .. } => {
+                formatter.write_str("page walk returned a repeated cursor")
+            }
+            Self::ItemLimitExceeded {
+                max_items,
+                observed_items,
+                ..
+            } => write!(
+                formatter,
+                "whole page would exceed the {max_items}-item budget ({observed_items} observed)"
+            ),
+        }
+    }
+}
+
+impl<F: Error + 'static, P: Error + 'static> Error for PageWalkError<F, P> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fetch { error, .. } => Some(error),
+            Self::Process { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Process complete pages without accumulating the entire remote collection.
+///
+/// Unlike [`collect_paginated_list`], which publishes a catalogue only after
+/// complete drainage, this helper calls a consumer once per admitted page.
+/// It returns `Completed` only after a null continuation, or `Paused` with
+/// the exact cursor when a page or item budget is reached at a complete page
+/// boundary. Empty-string cursors are opaque values and are passed unchanged.
+///
+/// A fetched page that would exceed the remaining item budget is rejected
+/// *before* its callback runs. No partial page is processed and no cursor is
+/// returned that skips unprocessed items. Earlier callbacks are not rolled
+/// back. A caller that needs resumable processing near the item ceiling should
+/// choose a source page size compatible with its item budget.
+///
+/// Cycle checks cover this invocation, including its supplied starting cursor.
+/// A caller resuming multiple paused walks must track cross-invocation cycles,
+/// if needed. The helper does not choose source ordering, snapshots, visibility,
+/// authorization, checkpoint semantics, byte limits, deadlines, or callback
+/// idempotence; callers retain those responsibilities.
+///
+/// # Errors
+/// Rejects zero limits, fetch or process failures, repeated cursors, and pages
+/// exceeding the item budget. Progress in an error records only successful
+/// callback completions, not durable source acknowledgement.
+pub async fn walk_paginated_list<T, F, P, Fetch, FetchFuture, Process>(
+    limits: ListDrainLimits,
+    start_cursor: Option<String>,
+    mut fetch_page: Fetch,
+    mut process_page: Process,
+) -> Result<PageWalkOutcome, PageWalkError<F, P>>
+where
+    Fetch: FnMut(Option<String>) -> FetchFuture,
+    FetchFuture: Future<Output = Result<FetchedListPage<T>, F>>,
+    Process: FnMut(Vec<T>) -> Result<(), P>,
+{
+    if limits.max_pages == 0 || limits.max_items == 0 {
+        return Err(PageWalkError::InvalidLimits);
+    }
+
+    let mut progress = PageWalkProgress::default();
+    let mut cursor = start_cursor;
+    let mut seen_cursors = HashSet::new();
+    if let Some(initial) = &cursor {
+        seen_cursors.insert(initial.clone());
+    }
+
+    loop {
+        let page = fetch_page(cursor)
+            .await
+            .map_err(|error| PageWalkError::Fetch { error, progress })?;
+        let observed_items = progress.items.saturating_add(page.items.len());
+        if page.items.len() > limits.max_items - progress.items {
+            return Err(PageWalkError::ItemLimitExceeded {
+                max_items: limits.max_items,
+                observed_items,
+                progress,
+            });
+        }
+        if let Some(next) = &page.next_cursor {
+            if !seen_cursors.insert(next.clone()) {
+                return Err(PageWalkError::RepeatedCursor {
+                    cursor: next.clone(),
+                    progress,
+                });
+            }
+        }
+
+        process_page(page.items).map_err(|error| PageWalkError::Process { error, progress })?;
+        progress.pages += 1;
+        progress.items = observed_items;
+        match page.next_cursor {
+            None => return Ok(PageWalkOutcome::Completed(progress)),
+            Some(next_cursor)
+                if progress.pages == limits.max_pages || progress.items == limits.max_items =>
+            {
+                return Ok(PageWalkOutcome::Paused {
+                    progress,
+                    next_cursor,
+                });
+            }
+            Some(next_cursor) => cursor = Some(next_cursor),
+        }
+    }
 }
 
 /// Page returned from a deterministic MCP list operation.
@@ -478,6 +646,239 @@ mod tests {
                 observed_items: 2,
             })
         );
+    }
+
+    #[test]
+    fn incremental_walk_pauses_at_boundary_and_resumes_empty_opaque_cursor() {
+        use super::{walk_paginated_list, PageWalkOutcome, PageWalkProgress};
+        let mut got = Vec::new();
+        let first = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(1, 10),
+            None,
+            |cursor| {
+                assert_eq!(cursor, None);
+                std::future::ready(Ok::<_, String>(FetchedListPage::new(
+                    vec![1],
+                    Some(String::new()),
+                )))
+            },
+            |items| {
+                got.extend(items);
+                Ok::<_, String>(())
+            },
+        ))
+        .unwrap();
+        let PageWalkOutcome::Paused {
+            progress,
+            next_cursor,
+        } = first
+        else {
+            panic!("nonterminal page must pause")
+        };
+        assert_eq!(progress, PageWalkProgress { pages: 1, items: 1 });
+        assert_eq!(next_cursor, "");
+        let second = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(2, 10),
+            Some(next_cursor),
+            |cursor| {
+                assert_eq!(cursor, Some(String::new()));
+                std::future::ready(Ok::<_, String>(FetchedListPage::new(vec![2], None)))
+            },
+            |items| {
+                got.extend(items);
+                Ok::<_, String>(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            second,
+            PageWalkOutcome::Completed(PageWalkProgress { pages: 1, items: 1 })
+        );
+        assert_eq!(got, vec![1, 2]);
+    }
+
+    #[test]
+    fn incremental_walk_item_budget_pauses_only_at_complete_boundary() {
+        use super::{walk_paginated_list, PageWalkOutcome, PageWalkProgress};
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(3, 2),
+            None,
+            |_| {
+                std::future::ready(Ok::<_, String>(FetchedListPage::new(
+                    vec![1, 2],
+                    Some("next".into()),
+                )))
+            },
+            |_| Ok::<_, String>(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            result,
+            PageWalkOutcome::Paused {
+                progress: PageWalkProgress { pages: 1, items: 2 },
+                next_cursor: "next".into()
+            }
+        );
+        let terminal = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(1, 2),
+            None,
+            |_| std::future::ready(Ok::<_, String>(FetchedListPage::new(vec![1, 2], None))),
+            |_| Ok::<_, String>(()),
+        ))
+        .unwrap();
+        assert_eq!(
+            terminal,
+            PageWalkOutcome::Completed(PageWalkProgress { pages: 1, items: 2 })
+        );
+    }
+
+    #[test]
+    fn incremental_walk_rejects_overflow_before_partial_page_processing() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let mut pages = VecDeque::from([
+            FetchedListPage::new(vec![1], Some("next".into())),
+            FetchedListPage::new(vec![2, 3], None),
+        ]);
+        let mut got = Vec::new();
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(3, 2),
+            None,
+            |_| std::future::ready(pages.pop_front().ok_or("missing page")),
+            |items| {
+                got.extend(items);
+                Ok::<_, &str>(())
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::ItemLimitExceeded {
+                max_items: 2,
+                observed_items: 3,
+                progress: PageWalkProgress { pages: 1, items: 1 },
+            })
+        );
+        assert_eq!(got, vec![1]);
+    }
+
+    #[test]
+    fn incremental_walk_rejects_cycle_before_processing_repeated_page() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let mut calls = 0;
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(3, 10),
+            Some("start".into()),
+            |cursor| {
+                assert_eq!(cursor.as_deref(), Some("start"));
+                std::future::ready(Ok::<_, &str>(FetchedListPage::new(
+                    vec![1],
+                    Some("start".into()),
+                )))
+            },
+            |_| {
+                calls += 1;
+                Ok::<_, &str>(())
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::RepeatedCursor {
+                cursor: "start".into(),
+                progress: PageWalkProgress::default()
+            })
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn incremental_walk_rejects_multi_hop_cursor_cycle() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let mut pages = VecDeque::from([
+            FetchedListPage::new(vec![1], Some("a".into())),
+            FetchedListPage::new(vec![2], Some("b".into())),
+            FetchedListPage::new(vec![3], Some("a".into())),
+        ]);
+        let mut got = Vec::new();
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(4, 10),
+            None,
+            |_| std::future::ready(pages.pop_front().ok_or("missing page")),
+            |items| {
+                got.extend(items);
+                Ok::<_, &str>(())
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::RepeatedCursor {
+                cursor: "a".into(),
+                progress: PageWalkProgress { pages: 2, items: 2 }
+            })
+        );
+        assert_eq!(got, vec![1, 2]);
+    }
+
+    #[test]
+    fn incremental_walk_fetch_failure_retains_only_completed_callback_progress() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let mut requested = Vec::new();
+        let mut processed = Vec::new();
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(3, 10),
+            None,
+            |cursor| {
+                requested.push(cursor.clone());
+                std::future::ready(if cursor.is_none() {
+                    Ok(FetchedListPage::<u8>::new(vec![], Some("later".into())))
+                } else {
+                    Err("read failed")
+                })
+            },
+            |items| {
+                processed.push(items);
+                Ok::<_, &str>(())
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::Fetch {
+                error: "read failed",
+                progress: PageWalkProgress { pages: 1, items: 0 },
+            })
+        );
+        assert_eq!(requested, vec![None, Some("later".into())]);
+        assert_eq!(processed, vec![Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn incremental_walk_callback_failure_and_zero_limits_are_explicit() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(2, 10),
+            None,
+            |_| {
+                std::future::ready(Ok::<_, &str>(FetchedListPage::new(
+                    vec![1],
+                    Some("next".into()),
+                )))
+            },
+            |_| Err::<(), _>("callback failed"),
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::Process {
+                error: "callback failed",
+                progress: PageWalkProgress::default()
+            })
+        );
+        for limits in [ListDrainLimits::new(0, 1), ListDrainLimits::new(1, 0)] {
+            let result = poll_ready(walk_paginated_list(
+                limits,
+                None,
+                |_| std::future::ready(Ok::<_, &str>(FetchedListPage::<u8>::new(vec![], None))),
+                |_| Ok::<_, &str>(()),
+            ));
+            assert_eq!(result, Err(PageWalkError::InvalidLimits));
+        }
     }
 
     #[test]
