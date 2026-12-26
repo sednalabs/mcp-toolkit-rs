@@ -1,20 +1,24 @@
 # Current MCP Baseline
 
-Baseline verified against the workspace manifests and lockfile: 2026-11-06.
+Baseline verified against the workspace manifests and lockfile: 2026-12-26.
 
-The workspace pins `rmcp` and `rmcp-macros` to `3.9.0`, with a maintained
-source override described below. [SDK PR #8](https://github.com/sednalabs/rust-sdk/pull/8)
-is the new candidate; [PR #330](https://github.com/sednalabs/mcp-toolkit-rs/pull/330)
+The workspace pins `rmcp` and `rmcp-macros` to `3.17.0`, with a maintained
+source override described below. [SDK PR #8](https://github.com/sednalabs/rust-sdk/pull/12)
+qualifies the retained source; [PR #330](https://github.com/sednalabs/mcp-toolkit-rs/pull/330)
 records the previous 3.8 qualification, not proof for this source. The protocol baseline remains
 [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning);
 an SDK release number does not change the protocol date.
 
 The workspace patches `rmcp` and `rmcp-macros` to maintained SDK revision
-[`31e83f4f752001d2afc386254a4d17b5eab5f419`](https://github.com/sednalabs/rust-sdk/commit/31e83f4f752001d2afc386254a4d17b5eab5f419)
-on top of the complete `3.9.0` release. The carry retains duplicate-`Origin`
+[`8e189709e96ebb8ff99b6ae776060aad98166b99`](https://github.com/sednalabs/rust-sdk/commit/8e189709e96ebb8ff99b6ae776060aad98166b99)
+on top of the complete `3.17.0` release. The carry retains duplicate-`Origin`
 rejection, strict serialized `Origin` parsing, and current-protocol no-SSE-replay
-behavior that the official release does not supply. This is not the unmodified
-official SDK.
+behavior that the official release does not supply. It also retains the typed
+optional Events model (without dropping upstream unknown capabilities) and
+boxes large dispatcher futures. This is not the unmodified official SDK.
+The core crate selects upstream default features explicitly without `chrono`;
+3.17.0 uses `jiff` for internal clock and wire-time formatting. The old
+local time implementation is not carried.
 The toolkit workspace can therefore validate and consume that exact source
 revision. Cargo patch tables are root-workspace-local: a consumer of toolkit
 crates does not inherit this override. Consumers that need the correction must
@@ -65,7 +69,7 @@ must not be used to bypass those checks or any normal authorization decision.
 
 The [official extension registry](https://modelcontextprotocol.io/extensions/overview)
 currently marks MCP Apps stable, and Tasks and Skills beta. They remain opt-in;
-upgrading RMCP does not advertise them or prove client support. RMCP 3.9 adds
+upgrading RMCP does not advertise them or prove client support. RMCP 3.9 introduced
 Skills types, manifest-boundary checks and negotiated handlers. Toolkit exposes
 those upstream types rather than introducing a parallel protocol model.
 
