@@ -23,6 +23,55 @@ crates.io yet; consumers should use Git dependencies and commit their own
 - **Reporting a vulnerability:** follow [SECURITY.md](SECURITY.md). Do not include credentials or sensitive deployment details in a public issue.
 - **Contributing or preparing a release:** read [CONTRIBUTING.md](CONTRIBUTING.md), [public landing policy](docs/public-landing-policy.md), and [dependency governance](docs/dependency-governance.md).
 
+## Choose a hosting boundary
+
+Start with the smallest surface your client needs. RMCP handles protocol
+messages. The toolkit composes transport, authentication and policy helpers.
+Your application decides which resources a caller may use and which actions
+may actually run.
+
+| Client requirement | Starting point | Responsibility retained by the application |
+| --- | --- | --- |
+| A local client launches a subprocess | `stdio::serve_stdio` or `StdioServerBuilder` | Restrict process credentials, file access and provider operations. Keep stdout available for protocol messages. |
+| A client connects over Streamable HTTP | [LocalMcpHttpServerBuilder](crates/mcp-toolkit-server/src/http.rs) | Choose the listener, TLS boundary, allowed hosts and origins, authentication and limits. |
+| An existing router has its own middleware or health contract | `LocalMcpHttpRuntimeBuilder` with `LocalMcpHttpRouterBuilder` | Check middleware order across MCP, discovery and health routes. Preserve any stricter response and identity rules. |
+| Several independent upstream servers must appear behind one endpoint | Evaluate a separate MCP gateway | Define routing, tool naming, per-upstream credentials, failure isolation and caller propagation before aggregating anything. |
+
+### Compose a protected HTTP service
+
+- Start with the [composition guide](docs/server-composition-layer.md) and
+  [hosted example](templates/hosted-http-auth-server/src/lib.rs). Check the
+  resolved Cargo features. The example demonstrates a delegation mode.
+  Select the authenticator appropriate to your trust model.
+- Configure the [auth surface](docs/auth-surface.md) with a trusted issuer,
+  the intended resource and required scopes as applicable. With the
+  `auth` feature, install the layer using `.auth_layer(layer)` before
+  `.build(factory)`. Setting `.auth_enabled(true)` alone does **not**
+  install an authenticator. Check the actual bind address before serving.
+- Derive the caller from verified request context. Keep provider credentials
+  separate. A session identifier supports transport continuity and cannot
+  prove ownership of a job or authorize a write. Recheck access when a tool
+  runs, even if it appeared in a filtered tool list.
+- For an irreversible operation, follow the [guarded action pattern](docs/guarded-action-pattern.md).
+  Bind approval to the caller, target and exact action. If dispatch times
+  out, reconcile the outcome before attempting another write.
+
+### Verify an adoption
+
+Capture the current tool list, response shapes and denial behaviour with
+synthetic fixtures. Change one layer at a time. Check an allowed read, an
+unauthenticated request, a wrong audience, insufficient scope, a disallowed
+Host or Origin and a second caller trying to reuse state. Check discovery
+and health independently, including what they disclose. Exercise each
+supported protocol and session mode. Confirm denied calls have no provider
+side effects.
+
+Run the [contract tests](docs/contract-testing.md) in the consuming workspace.
+Record the resolved revisions, features and lockfile. Cargo patches at the
+toolkit workspace root do not automatically apply downstream. Keep the
+previous configuration and lockfile together for rollback. See the
+[toolkit boundary](docs/toolkit-boundary.md) before proposing a new helper.
+
 ## Sedna Labs package family
 
 The canonical first-wave package family for the Sedna Labs MCP Toolkit for Rust

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use rmcp::model::{DetailedTask, InputRequest, Task};
 use rmcp::task_manager::{TaskContext, TaskExit, TaskFuture, TaskManager, TaskOptions};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::Notify;
 
 mod panic_future;
@@ -138,7 +137,9 @@ struct TaskBinding {
     principal: TaskPrincipal,
     observed: Mutex<ObservedTaskState>,
     signal: TaskSignal,
-    read_gate: AsyncMutex<()>,
+    // Serialize native readback through revision and lease publication.
+    // Neither the synchronous caller nor the observer awaits under this gate.
+    read_gate: Mutex<()>,
     last_read_at: Mutex<Option<std::time::Instant>>,
     observation_done: Notify,
 }
@@ -149,7 +150,7 @@ impl TaskBinding {
             principal,
             observed: Mutex::new(ObservedTaskState { revision: 1, task }),
             signal,
-            read_gate: AsyncMutex::new(()),
+            read_gate: Mutex::new(()),
             last_read_at: Mutex::new(None),
             observation_done: Notify::new(),
         }
@@ -737,16 +738,7 @@ impl TaskAuthority {
         task_id: &str,
     ) -> Result<AuthorizedTaskSnapshot, TaskAuthorityError> {
         let binding = self.binding_for(principal, task_id)?;
-        let signal_generation = binding.signal.generation();
-        let task = self.manager.get_task(task_id);
-        if let Ok(task) = task {
-            return self.observe_or_close(&binding, task_id, task, signal_generation);
-        }
-        self.remove_binding(task_id);
-        if self.is_closed()? {
-            return Err(TaskAuthorityError::Closed);
-        }
-        Err(TaskAuthorityError::TaskNotFound)
+        self.observe_current(&binding, task_id)
     }
 
     /// Delivers RMCP `tasks/update` input responses after principal validation.
@@ -891,8 +883,27 @@ impl TaskAuthority {
         binding: &TaskBinding,
         task_id: &str,
     ) -> Result<AuthorizedTaskSnapshot, TaskAuthorityError> {
+        self.observe_current_with_readback(binding, task_id, || self.manager.get_task(task_id))
+    }
+
+    fn observe_current_with_readback(
+        &self,
+        binding: &TaskBinding,
+        task_id: &str,
+        readback: impl FnOnce() -> Result<DetailedTask, rmcp::ErrorData>,
+    ) -> Result<AuthorizedTaskSnapshot, TaskAuthorityError> {
+        // Native manager readback is synchronous and does not acquire Toolkit
+        // state. Acquire the per-binding gate before reading, not just before
+        // assigning a revision: an earlier read must never publish later.
+        let _read_guard = match binding.read_gate.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.force_close();
+                return Err(TaskAuthorityError::StateUnavailable);
+            }
+        };
         let signal_generation = binding.signal.generation();
-        let task = self.manager.get_task(task_id);
+        let task = readback();
         if let Ok(task) = task {
             return self.observe_or_close(binding, task_id, task, signal_generation);
         }
@@ -1286,7 +1297,16 @@ async fn observation_loop(
             continue;
         }
 
-        let _read_guard = binding.read_gate.lock().await;
+        // Selection and rate-limit awaits above are complete. The shared
+        // synchronous gate spans this native read and all its publication; it
+        // is dropped at the end of this iteration, before the next await.
+        let _read_guard = match binding.read_gate.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                manager.shutdown();
+                return;
+            }
+        };
         let recent_read = binding
             .last_read_at
             .lock()

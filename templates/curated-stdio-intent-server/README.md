@@ -111,5 +111,6 @@ LF). Leave it unset to retain the pinned RMCP default. Over-limit input is
 discarded through its next LF; subsequent valid requests still work.
 RMCP may return a generic JSON-RPC Invalid Request error (`-32600`) if the
 request ID is safely recoverable from a bounded prefix. Uncorrelatable
-oversized requests are discarded silently. The setting neither limits outgoing response size nor
-replaces authorization, transport access control, or tool input validation.
+oversized requests are discarded without a JSON-RPC response. The setting
+neither limits outgoing response size nor replaces authorization, transport
+access control, or tool input validation.
