@@ -1,0 +1,71 @@
+name: public-rust-offline-components
+on:
+  push:
+    branches: [diagnostic/offline-rust-1-99-0]
+    paths: ['.github/workflows/public-rust-offline-components.yml']
+permissions:
+  contents: read
+jobs:
+  fetch-public-components:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch and verify official immutable Rust components
+        shell: bash
+        run: |
+          set -euo pipefail
+          export OUT="$RUNNER_TEMP/rust-offline-1.99.0"
+          mkdir -p "$OUT"
+          cd "$OUT"
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          # Primary release key independently pinned from rust-lang/rustup
+          # 1.25.2 src/rust-key.pgp.ascii (public upstream provenance).
+          export RUST_PRIMARY_KEY=108F66205EAEB0AAA8DD5E1C85AB96E6FA1BE5FE
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 -o rust-key.gpg.ascii https://static.rust-lang.org/rust-key.gpg.ascii
+          gpg --batch --with-colons --show-keys rust-key.gpg.ascii | awk -F: -v want="$RUST_PRIMARY_KEY" '$1=="pub"{pubs++; pending=1} $1=="fpr" && pending{if ($10 != want) bad=1; pending=0} END{exit(pubs != 1 || bad || pending)}'
+          gpg --batch --import rust-key.gpg.ascii
+          for suffix in '' .sha256 .asc; do
+            f="channel-rust-1.99.0.toml$suffix"
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 -o "$f" "https://static.rust-lang.org/dist/$f"
+          done
+          gpg --batch --status-fd 1 --verify channel-rust-1.99.0.toml.asc channel-rust-1.99.0.toml > manifest-signature-status.txt
+          awk -v want="$RUST_PRIMARY_KEY" '$2=="VALIDSIG" {n++; if ($3 != want && $NF != want) bad=1} END{exit(n != 1 || bad)}' manifest-signature-status.txt
+          python3 - <<'PY'
+          import hashlib, pathlib, re, tomllib, urllib.parse, subprocess
+          manifest = pathlib.Path("channel-rust-1.99.0.toml")
+          checksum = pathlib.Path(str(manifest)+".sha256").read_text().split()[0]
+          assert re.fullmatch(r"[a-f0-9]{64}", checksum)
+          assert hashlib.sha256(manifest.read_bytes()).hexdigest() == checksum
+          d = tomllib.loads(manifest.read_text())
+          assert d["pkg"]["rust"]["version"].split()[0] == "1.99.0"
+          target = "x86_64-unknown-linux-gnu"
+          expected = []
+          for name in ("rustc", "cargo", "rust-std"):
+              comp = d["pkg"][name]["target"][target]
+              assert comp["available"] is True
+              url, digest = comp["xz_url"], comp["xz_hash"]
+              u = urllib.parse.urlsplit(url)
+              assert u.scheme == "https" and u.netloc == "static.rust-lang.org" and u.path.startswith("/dist/") and not u.query and not u.fragment
+              filename = pathlib.PurePosixPath(u.path).name
+              assert filename.startswith(name + "-") and filename.endswith("-"+target+".tar.xz")
+              assert re.fullmatch(r"[a-f0-9]{64}", digest)
+              subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "300", "-o", filename, url], check=True)
+              with open(filename, "rb") as f:
+                  actual = hashlib.file_digest(f, "sha256").hexdigest()
+              assert actual == digest
+              expected.append(f"{digest}  {filename}\n")
+          pathlib.Path("COMPONENTS.sha256").write_text("".join(expected))
+          PY
+          sha256sum -c COMPONENTS.sha256
+          ls -lh -- *.tar.xz
+      - name: Upload verified public compiler component archives
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rust-1.99.0-x86_64-linux-offline-components
+          path: ${{ runner.temp }}/rust-offline-1.99.0/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
