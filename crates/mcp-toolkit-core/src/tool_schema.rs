@@ -273,7 +273,8 @@ impl std::error::Error for SchemaDialectError {}
 /// Only local references rooted at `#/$defs/` are accepted. Their URI-fragment
 /// suffix is percent-decoded before JSON Pointer resolution. Resolution never
 /// performs I/O, and unresolved or recursive references fail closed. The
-/// validator first preflights the complete compact-JSON input byte size and raw
+/// validator uses iterative cursor-based depth-first traversal (no Rust call-stack
+/// recursion); it first preflights the complete compact-JSON input byte size and raw
 /// node count before resolving a root `$ref`. It then checks configured
 /// forbidden keys on every submitted or referenced root-chain schema and
 /// validates every raw document node. Reference-chain validation is separate,
@@ -339,48 +340,71 @@ fn preflight_schema_input(
     preflight_json_value(schema, policy, &mut SchemaInputBudget::default())
 }
 
+// Store one cursor per open JSON container rather than recursing or queuing
+// every child. Existing node/byte charges and their order remain unchanged.
+enum PreflightTask<'a> {
+    Value(&'a Value),
+    Array(std::slice::Iter<'a, Value>),
+    Object(serde_json::map::Iter<'a>),
+}
+
 fn preflight_json_value(
     value: &Value,
     policy: &SchemaDialectPolicy,
     budget: &mut SchemaInputBudget,
 ) -> Result<(), SchemaDialectError> {
-    budget.nodes = budget
-        .nodes
-        .checked_add(1)
-        .ok_or(SchemaDialectError::NodeBudgetExceeded {
-            max_nodes: policy.max_nodes,
-        })?;
-    if budget.nodes > policy.max_nodes {
-        return Err(SchemaDialectError::NodeBudgetExceeded {
-            max_nodes: policy.max_nodes,
-        });
-    }
+    let mut stack = vec![PreflightTask::Value(value)];
+    while let Some(task) = stack.pop() {
+        let value = match task {
+            PreflightTask::Value(value) => value,
+            PreflightTask::Array(mut values) => {
+                if let Some(value) = values.next() {
+                    stack.push(PreflightTask::Array(values));
+                    stack.push(PreflightTask::Value(value));
+                }
+                continue;
+            }
+            PreflightTask::Object(mut entries) => {
+                if let Some((key, value)) = entries.next() {
+                    charge_json_string_bytes(key, policy, budget)?;
+                    stack.push(PreflightTask::Object(entries));
+                    stack.push(PreflightTask::Value(value));
+                }
+                continue;
+            }
+        };
+        budget.nodes = budget
+            .nodes
+            .checked_add(1)
+            .ok_or(SchemaDialectError::NodeBudgetExceeded {
+                max_nodes: policy.max_nodes,
+            })?;
+        if budget.nodes > policy.max_nodes {
+            return Err(SchemaDialectError::NodeBudgetExceeded {
+                max_nodes: policy.max_nodes,
+            });
+        }
 
-    match value {
-        Value::Null => charge_input_bytes(4, policy, budget),
-        Value::Bool(true) => charge_input_bytes(4, policy, budget),
-        Value::Bool(false) => charge_input_bytes(5, policy, budget),
-        Value::Number(number) => charge_json_number_bytes(number, policy, budget),
-        Value::String(string) => charge_json_string_bytes(string, policy, budget),
-        Value::Array(values) => {
-            charge_input_bytes(2, policy, budget)?;
-            charge_input_bytes(values.len().saturating_sub(1), policy, budget)?;
-            for value in values {
-                preflight_json_value(value, policy, budget)?;
+        match value {
+            Value::Null => charge_input_bytes(4, policy, budget)?,
+            Value::Bool(true) => charge_input_bytes(4, policy, budget)?,
+            Value::Bool(false) => charge_input_bytes(5, policy, budget)?,
+            Value::Number(number) => charge_json_number_bytes(number, policy, budget)?,
+            Value::String(string) => charge_json_string_bytes(string, policy, budget)?,
+            Value::Array(values) => {
+                charge_input_bytes(2, policy, budget)?;
+                charge_input_bytes(values.len().saturating_sub(1), policy, budget)?;
+                stack.push(PreflightTask::Array(values.iter()));
             }
-            Ok(())
-        }
-        Value::Object(object) => {
-            charge_input_bytes(2, policy, budget)?;
-            charge_input_bytes(object.len().saturating_sub(1), policy, budget)?;
-            charge_input_bytes(object.len(), policy, budget)?;
-            for (key, value) in object {
-                charge_json_string_bytes(key, policy, budget)?;
-                preflight_json_value(value, policy, budget)?;
+            Value::Object(object) => {
+                charge_input_bytes(2, policy, budget)?;
+                charge_input_bytes(object.len().saturating_sub(1), policy, budget)?;
+                charge_input_bytes(object.len(), policy, budget)?;
+                stack.push(PreflightTask::Object(object.iter()));
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -481,21 +505,27 @@ fn resolve_root<'a>(
     policy: &SchemaDialectPolicy,
     state: &mut SchemaTraversalState,
 ) -> Result<&'a Value, SchemaDialectError> {
-    validate_root_chain_schema(schema, policy)?;
-    let Some(object) = schema.as_object() else {
-        return Ok(schema);
-    };
-    let Some(reference) = object.get("$ref") else {
-        return Ok(schema);
-    };
-    let reference = reference
-        .as_str()
-        .ok_or_else(|| SchemaDialectError::UnsupportedReference {
-            reference: reference_value_preview(reference),
-        })?;
-    resolve_reference(reference, document, policy, state, |resolved, state| {
-        resolve_root(resolved, document, policy, state)
-    })
+    let initial_depth = state.active_references.len();
+    let result = (|| {
+        let mut current = schema;
+        loop {
+            validate_root_chain_schema(current, policy)?;
+            let Some(object) = current.as_object() else {
+                return Ok(current);
+            };
+            let Some(reference) = object.get("$ref") else {
+                return Ok(current);
+            };
+            let reference = reference
+                .as_str()
+                .ok_or_else(|| SchemaDialectError::UnsupportedReference {
+                    reference: reference_value_preview(reference),
+                })?;
+            current = enter_reference(reference, document, policy, state)?;
+        }
+    })();
+    state.active_references.truncate(initial_depth);
+    result
 }
 
 fn validate_root_chain_schema(
@@ -562,76 +592,183 @@ fn root_type_includes_object(type_value: Option<&Value>) -> Result<bool, SchemaD
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaWalkMode {
+    RawDocument,
+    ReferenceGraph,
+}
+
+// Continuation frames own only borrowed iterators. Width does not turn into
+// a second unbounded roster; stack allocation grows with active traversal
+// depth, subject to the existing raw/reference node and reference-chain limits.
+enum ValueChildren<'a> {
+    Array(std::slice::Iter<'a, Value>),
+    Object(serde_json::map::Values<'a>),
+}
+
+impl<'a> ValueChildren<'a> {
+    fn next(&mut self) -> Option<&'a Value> {
+        match self {
+            Self::Array(values) => values.next(),
+            Self::Object(values) => values.next(),
+        }
+    }
+}
+
+enum SchemaTask<'a> {
+    Schema(&'a Value, &'a str, SchemaWalkMode),
+    Keywords(serde_json::map::Iter<'a>, SchemaWalkMode),
+    SchemaChildren(ValueChildren<'a>, &'a str, SchemaWalkMode),
+    Dependencies(serde_json::map::Values<'a>, SchemaWalkMode),
+    Data(&'a Value),
+    DataChildren(ValueChildren<'a>),
+    Reference(&'a Value),
+    LeaveReference,
+}
+
 fn traverse_schema(
     schema: &Value,
     document: &Value,
     policy: &SchemaDialectPolicy,
     state: &mut SchemaTraversalState,
 ) -> Result<(), SchemaDialectError> {
-    traverse_schema_at(schema, document, policy, state, "<schema>")
+    let initial_depth = state.active_references.len();
+    let result = traverse_schema_iterative(schema, document, policy, state);
+    state.active_references.truncate(initial_depth);
+    result
 }
 
-fn traverse_schema_at(
-    schema: &Value,
-    document: &Value,
+fn traverse_schema_iterative<'a>(
+    schema: &'a Value,
+    document: &'a Value,
     policy: &SchemaDialectPolicy,
     state: &mut SchemaTraversalState,
-    context: &str,
 ) -> Result<(), SchemaDialectError> {
-    count_node(policy, state)?;
-    match schema {
-        Value::Object(object) => {
-            reject_unsupported_schema_keywords(object)?;
-            if let Some(reference) = object.get("$ref") {
-                validate_reference_graph(reference, document, policy, state)?;
-            }
-            for (schema_keyword, value) in object {
-                match schema_keyword.as_str() {
-                    "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
-                        traverse_schema_map(value, document, policy, state, schema_keyword)?;
+    use SchemaWalkMode::{RawDocument, ReferenceGraph};
+    let mut stack = vec![SchemaTask::Schema(schema, "<schema>", RawDocument)];
+    while let Some(task) = stack.pop() {
+        match task {
+            SchemaTask::Schema(schema, context, mode) => {
+                match mode {
+                    RawDocument => count_node(policy, state)?,
+                    ReferenceGraph => count_reference_graph_node(policy, state)?,
+                }
+                let Some(object) = schema.as_object() else {
+                    if schema.is_boolean() {
+                        continue;
                     }
-                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                        traverse_schema_array(value, document, policy, state, schema_keyword)?;
-                    }
-                    "items" => {
-                        traverse_schema_or_array(value, document, policy, state, schema_keyword)?;
-                    }
-                    "additionalItems" => {
-                        traverse_schema_at(value, document, policy, state, schema_keyword)?;
-                    }
-                    "additionalProperties"
-                    | "contains"
-                    | "propertyNames"
-                    | "not"
-                    | "if"
-                    | "then"
-                    | "else"
-                    | "unevaluatedProperties"
-                    | "unevaluatedItems"
-                    | "contentSchema" => {
-                        traverse_schema_at(value, document, policy, state, schema_keyword)?;
-                    }
-                    "dependencies" => {
-                        traverse_dependencies(value, document, policy, state)?;
-                    }
-                    _ => traverse_data(value, policy, state)?,
+                    return Err(invalid_schema_shape(context, "an object or boolean", schema));
+                };
+                reject_unsupported_schema_keywords(object)?;
+                stack.push(SchemaTask::Keywords(object.iter(), mode));
+                // A reference is validated before the object's raw child fields,
+                // exactly as in the recursive depth-first traversal.
+                if let Some(reference) = object.get("$ref") {
+                    stack.push(SchemaTask::Reference(reference));
                 }
             }
-        }
-        Value::Array(_) => {
-            return Err(invalid_schema_shape(
-                context,
-                "an object or boolean",
-                schema,
-            ));
-        }
-        Value::Bool(_) => {}
-        Value::Null | Value::Number(_) | Value::String(_) => {
-            return Err(invalid_schema_shape(
-                context,
-                "an object or boolean",
-                schema,
-            ));
+            SchemaTask::Reference(reference) => {
+                let reference = reference.as_str().ok_or_else(|| {
+                    SchemaDialectError::UnsupportedReference {
+                        reference: reference_value_preview(reference),
+                    }
+                })?;
+                let resolved = enter_reference(reference, document, policy, state)?;
+                stack.push(SchemaTask::LeaveReference);
+                stack.push(SchemaTask::Schema(resolved, "<schema>", ReferenceGraph));
+            }
+            SchemaTask::LeaveReference => {
+                state.active_references.pop();
+            }
+            SchemaTask::Keywords(mut entries, mode) => {
+                let Some((keyword, value)) = entries.next() else {
+                    continue;
+                };
+                stack.push(SchemaTask::Keywords(entries, mode));
+                let keyword = keyword.as_str();
+                match keyword {
+                    "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
+                        let object = value.as_object().ok_or_else(|| {
+                            invalid_schema_shape(keyword, "an object", value)
+                        })?;
+                        if mode == RawDocument {
+                            count_node(policy, state)?;
+                        }
+                        stack.push(SchemaTask::SchemaChildren(ValueChildren::Object(object.values()), keyword, mode));
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                        let array = value.as_array().ok_or_else(|| {
+                            invalid_schema_shape(keyword, "an array", value)
+                        })?;
+                        if mode == RawDocument {
+                            count_node(policy, state)?;
+                        }
+                        stack.push(SchemaTask::SchemaChildren(ValueChildren::Array(array.iter()), keyword, mode));
+                    }
+                    "items" => {
+                        if let Some(array) = value.as_array() {
+                            if mode == RawDocument {
+                                count_node(policy, state)?;
+                            }
+                            stack.push(SchemaTask::SchemaChildren(ValueChildren::Array(array.iter()), keyword, mode));
+                        } else {
+                            stack.push(SchemaTask::Schema(value, keyword, mode));
+                        }
+                    }
+                    "additionalItems" | "additionalProperties" | "contains"
+                    | "propertyNames" | "not" | "if" | "then" | "else"
+                    | "unevaluatedProperties" | "unevaluatedItems" | "contentSchema" => {
+                        stack.push(SchemaTask::Schema(value, keyword, mode));
+                    }
+                    "dependencies" => {
+                        let dependencies = value.as_object().ok_or_else(|| {
+                            invalid_schema_shape("dependencies", "an object", value)
+                        })?;
+                        if mode == RawDocument {
+                            count_node(policy, state)?;
+                        }
+                        stack.push(SchemaTask::Dependencies(dependencies.values(), mode));
+                    }
+                    _ if mode == RawDocument => stack.push(SchemaTask::Data(value)),
+                    _ => {}
+                }
+            }
+            SchemaTask::SchemaChildren(mut children, keyword, mode) => {
+                if let Some(child) = children.next() {
+                    stack.push(SchemaTask::SchemaChildren(children, keyword, mode));
+                    stack.push(SchemaTask::Schema(child, keyword, mode));
+                }
+            }
+            SchemaTask::Dependencies(mut dependencies, mode) => {
+                if let Some(dependency) = dependencies.next() {
+                    stack.push(SchemaTask::Dependencies(dependencies, mode));
+                    if dependency.is_object() || dependency.is_boolean() {
+                        stack.push(SchemaTask::Schema(dependency, "dependencies", mode));
+                    } else if !dependency.is_array() {
+                        return Err(invalid_schema_shape(
+                            "dependencies",
+                            "a schema object, boolean, or array",
+                            dependency,
+                        ));
+                    } else if mode == RawDocument {
+                        stack.push(SchemaTask::Data(dependency));
+                    }
+                }
+            }
+            SchemaTask::Data(value) => {
+                count_node(policy, state)?;
+                match value {
+                    Value::Object(object) => stack.push(SchemaTask::DataChildren(ValueChildren::Object(object.values()))),
+                    Value::Array(values) => stack.push(SchemaTask::DataChildren(ValueChildren::Array(values.iter()))),
+                    _ => {}
+                }
+            }
+            SchemaTask::DataChildren(mut children) => {
+                if let Some(child) = children.next() {
+                    stack.push(SchemaTask::DataChildren(children));
+                    stack.push(SchemaTask::Data(child));
+                }
+            }
         }
     }
     Ok(())
@@ -680,273 +817,6 @@ fn reject_unsupported_schema_keywords(
     reject_unsupported_reference_keywords(schema)
 }
 
-fn traverse_schema_map(
-    schemas: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    let schemas = schemas
-        .as_object()
-        .ok_or_else(|| invalid_schema_shape(keyword, "an object", schemas))?;
-    count_node(policy, state)?;
-    for schema in schemas.values() {
-        traverse_schema_at(schema, document, policy, state, keyword)?;
-    }
-    Ok(())
-}
-
-fn traverse_schema_array(
-    schemas: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    let schemas = schemas
-        .as_array()
-        .ok_or_else(|| invalid_schema_shape(keyword, "an array", schemas))?;
-    count_node(policy, state)?;
-    for schema in schemas {
-        traverse_schema_at(schema, document, policy, state, keyword)?;
-    }
-    Ok(())
-}
-
-fn traverse_schema_or_array(
-    schema: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    if schema.is_array() {
-        traverse_schema_array(schema, document, policy, state, keyword)
-    } else {
-        traverse_schema_at(schema, document, policy, state, keyword)
-    }
-}
-
-fn traverse_dependencies(
-    dependencies: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-) -> Result<(), SchemaDialectError> {
-    let Some(dependencies) = dependencies.as_object() else {
-        return Err(invalid_schema_shape(
-            "dependencies",
-            "an object",
-            dependencies,
-        ));
-    };
-    count_node(policy, state)?;
-    for dependency in dependencies.values() {
-        if dependency.is_object() || dependency.is_boolean() {
-            traverse_schema_at(dependency, document, policy, state, "dependencies")?;
-        } else if !dependency.is_array() {
-            return Err(invalid_schema_shape(
-                "dependencies",
-                "a schema object, boolean, or array",
-                dependency,
-            ));
-        } else {
-            traverse_data(dependency, policy, state)?;
-        }
-    }
-    Ok(())
-}
-
-fn traverse_data(
-    value: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-) -> Result<(), SchemaDialectError> {
-    count_node(policy, state)?;
-    match value {
-        Value::Object(object) => {
-            for value in object.values() {
-                traverse_data(value, policy, state)?;
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                traverse_data(value, policy, state)?;
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-    Ok(())
-}
-
-fn validate_reference_graph(
-    reference: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-) -> Result<(), SchemaDialectError> {
-    let reference = reference
-        .as_str()
-        .ok_or_else(|| SchemaDialectError::UnsupportedReference {
-            reference: reference_value_preview(reference),
-        })?;
-    resolve_reference(reference, document, policy, state, |resolved, state| {
-        traverse_reference_graph_schema(resolved, document, policy, state)
-    })
-}
-
-fn traverse_reference_graph_schema(
-    schema: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-) -> Result<(), SchemaDialectError> {
-    traverse_reference_graph_schema_at(schema, document, policy, state, "<schema>")
-}
-
-fn traverse_reference_graph_schema_at(
-    schema: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    context: &str,
-) -> Result<(), SchemaDialectError> {
-    count_reference_graph_node(policy, state)?;
-    let Some(object) = schema.as_object() else {
-        if schema.is_boolean() {
-            return Ok(());
-        }
-        return Err(invalid_schema_shape(
-            context,
-            "an object or boolean",
-            schema,
-        ));
-    };
-    reject_unsupported_schema_keywords(object)?;
-    if let Some(reference) = object.get("$ref") {
-        validate_reference_graph(reference, document, policy, state)?;
-    }
-    for (schema_keyword, value) in object {
-        match schema_keyword.as_str() {
-            "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
-                traverse_reference_graph_map(value, document, policy, state, schema_keyword)?;
-            }
-            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                traverse_reference_graph_array(value, document, policy, state, schema_keyword)?;
-            }
-            "items" => {
-                traverse_reference_graph_schema_or_array(
-                    value,
-                    document,
-                    policy,
-                    state,
-                    schema_keyword,
-                )?;
-            }
-            "additionalItems" => {
-                traverse_reference_graph_schema_at(value, document, policy, state, schema_keyword)?;
-            }
-            "additionalProperties"
-            | "contains"
-            | "propertyNames"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
-            | "unevaluatedProperties"
-            | "unevaluatedItems"
-            | "contentSchema" => {
-                traverse_reference_graph_schema_at(value, document, policy, state, schema_keyword)?;
-            }
-            "dependencies" => {
-                traverse_reference_graph_dependencies(value, document, policy, state)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn traverse_reference_graph_map(
-    schemas: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    let schemas = schemas
-        .as_object()
-        .ok_or_else(|| invalid_schema_shape(keyword, "an object", schemas))?;
-    for schema in schemas.values() {
-        traverse_reference_graph_schema_at(schema, document, policy, state, keyword)?;
-    }
-    Ok(())
-}
-
-fn traverse_reference_graph_array(
-    schemas: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    let schemas = schemas
-        .as_array()
-        .ok_or_else(|| invalid_schema_shape(keyword, "an array", schemas))?;
-    for schema in schemas {
-        traverse_reference_graph_schema_at(schema, document, policy, state, keyword)?;
-    }
-    Ok(())
-}
-
-fn traverse_reference_graph_schema_or_array(
-    schema: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-    keyword: &str,
-) -> Result<(), SchemaDialectError> {
-    if schema.is_array() {
-        traverse_reference_graph_array(schema, document, policy, state, keyword)
-    } else {
-        traverse_reference_graph_schema_at(schema, document, policy, state, keyword)
-    }
-}
-
-fn traverse_reference_graph_dependencies(
-    dependencies: &Value,
-    document: &Value,
-    policy: &SchemaDialectPolicy,
-    state: &mut SchemaTraversalState,
-) -> Result<(), SchemaDialectError> {
-    let Some(dependencies) = dependencies.as_object() else {
-        return Err(invalid_schema_shape(
-            "dependencies",
-            "an object",
-            dependencies,
-        ));
-    };
-    for dependency in dependencies.values() {
-        if dependency.is_object() || dependency.is_boolean() {
-            traverse_reference_graph_schema_at(
-                dependency,
-                document,
-                policy,
-                state,
-                "dependencies",
-            )?;
-        } else if !dependency.is_array() {
-            return Err(invalid_schema_shape(
-                "dependencies",
-                "a schema object, boolean, or array",
-                dependency,
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn count_node(
     policy: &SchemaDialectPolicy,
     state: &mut SchemaTraversalState,
@@ -973,16 +843,12 @@ fn count_reference_graph_node(
     Ok(())
 }
 
-fn resolve_reference<'a, T, F>(
+fn enter_reference<'a>(
     reference: &str,
     document: &'a Value,
     policy: &SchemaDialectPolicy,
     state: &mut SchemaTraversalState,
-    visit: F,
-) -> Result<T, SchemaDialectError>
-where
-    F: FnOnce(&'a Value, &mut SchemaTraversalState) -> Result<T, SchemaDialectError>,
-{
+) -> Result<&'a Value, SchemaDialectError> {
     let pointer = local_reference_pointer(reference, policy)?;
     if state.active_references.len() >= policy.max_reference_depth {
         return Err(SchemaDialectError::ReferenceDepthExceeded {
@@ -1005,9 +871,7 @@ where
                 reference: reference_error_preview(reference),
             })?;
     state.active_references.push(pointer);
-    let result = visit(resolved, state);
-    state.active_references.pop();
-    result
+    Ok(resolved)
 }
 
 fn local_reference_pointer(
@@ -1245,6 +1109,165 @@ mod tests {
     };
     use serde_json::{json, Map, Number, Value};
     use std::borrow::Cow;
+
+    // The caller owns the input Value; dispose of deep programmatically-created
+    // fixtures iteratively as well, so a serde_json destructor cannot obscure
+    // the validator's stack-safety behavior.
+    fn dispose_deep_json(value: Value) {
+        let mut stack = vec![value];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::Array(values) => stack.extend(values),
+                Value::Object(values) => stack.extend(values.into_iter().map(|(_, value)| value)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_walk_preserves_competing_error_precedence() {
+        let forbidden_root = SchemaDialectPolicy::new().with_forbidden_root_keywords(["oneOf"]);
+        assert_eq!(
+            validate_schema_dialect(
+                &json!({"$ref":"#/$defs/missing","oneOf":[]}),
+                &forbidden_root,
+            ),
+            Err(SchemaDialectError::ForbiddenRootKeyword { keyword: "oneOf".into() })
+        );
+        // Raw preflight budgets are charged before shape or local-reference
+        // checks, even for a caller-constructed malformed schema.
+        assert_eq!(
+            validate_schema_dialect(
+                &json!({"type":"object","additionalProperties":"invalid"}),
+                &SchemaDialectPolicy::new().with_max_nodes(1),
+            ),
+            Err(SchemaDialectError::NodeBudgetExceeded { max_nodes: 1 })
+        );
+        // Resolve the object's reference before traversing its own children.
+        assert_eq!(
+            validate_schema_dialect(
+                &json!({"type":"object","$ref":"#/$defs/missing","properties":{"a":false}}),
+                &SchemaDialectPolicy::new(),
+            ),
+            Err(SchemaDialectError::UnresolvedReference { reference: "#/$defs/missing".into() })
+        );
+        // Visit map siblings in their original deterministic iteration order.
+        assert_eq!(
+            validate_schema_dialect(
+                &json!({"type":"object","properties":{"a":"invalid","b":{"$ref":"#/$defs/missing"}}}),
+                &SchemaDialectPolicy::new(),
+            ),
+            Err(SchemaDialectError::InvalidSchemaShape {
+                keyword: "properties".into(), expected: "an object or boolean", actual: "a string",
+            })
+        );
+        // A referenced schema's graph walk reports its first shape error
+        // before the containing document's later raw schema visits.
+        assert_eq!(
+            validate_schema_dialect(
+                &json!({"$ref":"#/$defs/selected","$defs":{
+                    "selected":{"type":"object","items":"invalid"},
+                    "other":{"$dynamicRef":"unsupported"},
+                }}),
+                &SchemaDialectPolicy::new(),
+            ),
+            Err(SchemaDialectError::InvalidSchemaShape {
+                keyword: "items".into(), expected: "an object or boolean", actual: "a string",
+            })
+        );
+    }
+
+    #[test]
+    fn deep_programmatic_literal_and_referenced_schema_use_bounded_heap_cursors() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 8_192;
+                let mut literal = Value::Null;
+                for _ in 0..DEPTH {
+                    literal = Value::Array(vec![literal]);
+                }
+                let schema = json!({"type":"object", "const": Value::Null});
+                let mut object = match schema {
+                    Value::Object(object) => object,
+                    _ => unreachable!(),
+                };
+                object.insert("const".into(), literal);
+                let schema = Value::Object(object);
+                let policy = SchemaDialectPolicy::new().with_max_nodes(DEPTH + 3);
+                assert_eq!(validate_schema_dialect(&schema, &policy), Ok(()));
+                assert_eq!(
+                    validate_schema_dialect(&schema, &policy.clone().with_max_nodes(DEPTH + 2)),
+                    Err(SchemaDialectError::NodeBudgetExceeded { max_nodes: DEPTH + 2 })
+                );
+                dispose_deep_json(schema);
+
+                let mut nested = Value::Bool(true);
+                for _ in 0..DEPTH {
+                    let mut wrapper = Map::new();
+                    wrapper.insert("not".into(), nested);
+                    nested = Value::Object(wrapper);
+                }
+                let mut definition = Map::new();
+                definition.insert("type".into(), Value::String("object".into()));
+                definition.insert("not".into(), nested);
+                let mut defs = Map::new();
+                defs.insert("deep".into(), Value::Object(definition));
+                let mut document = Map::new();
+                document.insert("$ref".into(), Value::String("#/$defs/deep".into()));
+                document.insert("$defs".into(), Value::Object(defs));
+                let document = Value::Object(document);
+                assert_eq!(
+                    validate_schema_dialect(&document, &SchemaDialectPolicy::new().with_max_nodes(DEPTH + 20)),
+                    Ok(())
+                );
+                dispose_deep_json(document);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn deep_root_reference_chain_retains_depth_and_cycle_errors_without_recursion() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                const DEPTH: usize = 2_048;
+                let mut defs = Map::new();
+                for i in 0..DEPTH {
+                    let target = if i + 1 == DEPTH {
+                        json!({"type":"object"})
+                    } else {
+                        json!({"$ref":format!("#/$defs/r{}", i + 1)})
+                    };
+                    defs.insert(format!("r{i}"), target);
+                }
+                let document = json!({"$ref":"#/$defs/r0", "$defs":defs});
+                let policy = SchemaDialectPolicy::new()
+                    .with_max_nodes(DEPTH * 4)
+                    .with_max_reference_depth(DEPTH);
+                let mut state = super::SchemaTraversalState::default();
+                assert!(super::resolve_root(&document, &document, &policy, &mut state).is_ok());
+                assert!(state.active_references.is_empty());
+                let smaller = policy.clone().with_max_reference_depth(DEPTH - 1);
+                assert_eq!(
+                    super::resolve_root(&document, &document, &smaller, &mut state),
+                    Err(SchemaDialectError::ReferenceDepthExceeded { max_reference_depth: DEPTH - 1 })
+                );
+                assert!(state.active_references.is_empty());
+                let mut cyclic = document;
+                cyclic["$defs"][format!("r{}", DEPTH - 1)] = json!({"$ref":"#/$defs/r0"});
+                assert!(matches!(
+                    super::resolve_root(&cyclic, &cyclic, &policy.with_max_reference_depth(DEPTH + 1), &mut state),
+                    Err(SchemaDialectError::RecursiveReference { .. })
+                ));
+                assert!(state.active_references.is_empty());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn dialect_validation_accepts_an_object_root_resolved_from_local_defs() {
