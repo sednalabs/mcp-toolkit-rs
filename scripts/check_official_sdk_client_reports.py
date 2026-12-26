@@ -58,9 +58,9 @@ def summarize(
             valid = False
             continue
         raw = read_checked(paths[0])
+        checks = parse_checks(raw)
         if retain is not None:
             retain_checked(paths[0], reports, retain, raw)
-        checks = parse_checks(raw)
         counts = {
             status: sum(c["status"] == status for c in checks)
             for status in STATUSES
