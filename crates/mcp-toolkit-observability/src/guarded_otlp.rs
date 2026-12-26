@@ -140,6 +140,7 @@ fn origin_url(origin: &str) -> Result<Url, GuardedOtlpError> {
     let authority = authority.strip_suffix('/').unwrap_or(authority);
     if authority.is_empty()
         || !authority.bytes().all(|b| b.is_ascii_graphic())
+        || authority.ends_with(':')
         || authority.contains(['/', '\\', '@', '?', '#', '%'])
     {
         return Err(GuardedOtlpError::InvalidConfiguration);
@@ -154,6 +155,14 @@ fn origin_url(origin: &str) -> Result<Url, GuardedOtlpError> {
         || url.path() != "/"
         || url.port() == Some(0)
     {
+        return Err(GuardedOtlpError::InvalidConfiguration);
+    }
+    // WHATWG URLs normalize short, octal and hexadecimal IPv4 spellings.
+    // Do not silently redirect explicit authority to that numerical alias.
+    // Ordinary DNS case and valid bracketed IPv6 representations remain valid.
+    if url.host_str().is_some_and(|host| {
+        host.parse::<std::net::Ipv4Addr>().is_ok() && authority.split(':').next() != Some(host)
+    }) {
         return Err(GuardedOtlpError::InvalidConfiguration);
     }
     Ok(url)

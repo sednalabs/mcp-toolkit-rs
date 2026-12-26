@@ -1,7 +1,8 @@
 # Opt-in guarded OTLP/HTTP exporters
 
 The `guarded-otlp` feature is explicitly opt-in. The caller provides an
-approved HTTPS origin (authority only), one dedicated trust certificate,
+approved HTTPS origin (authority only, no empty port or noncanonical numerical
+IPv4 alias), one dedicated trust certificate,
 combined PEM client identity, request/response byte and time limits, and
 metric temporality. No ambient exporter, endpoint, credential, headers,
 compression selection, proxies, redirects, retries, key logging, or global

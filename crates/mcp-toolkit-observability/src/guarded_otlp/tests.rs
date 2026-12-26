@@ -13,6 +13,11 @@ fn exact_origin_and_limits() {
         "https://localhost\\invalid",
         " https://localhost",
         "https://localhost:0",
+        "https://localhost:",
+        "https://127.1",
+        "https://0177.0.0.1:443",
+        "https://0x7f000001",
+        "https://127.0.0.1.",
     ] {
         assert_eq!(
             origin_url(invalid).unwrap_err(),
@@ -34,6 +39,32 @@ fn exact_origin_and_limits() {
             .unwrap()
             .path(),
         "/v1/metrics"
+    );
+    // The underlying parser accepts these ambiguous forms and normalizes them.
+    assert_eq!(
+        Url::parse("https://127.1").unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        Url::parse("https://0177.0.0.1:443").unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        Url::parse("https://0x7f000001").unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(Url::parse("https://localhost:").unwrap().port(), None);
+    assert_eq!(
+        origin_url("https://EXAMPLE.invalid:443")
+            .unwrap()
+            .host_str(),
+        Some("example.invalid")
+    );
+    assert_eq!(
+        origin_url("https://[0:0:0:0:0:0:0:1]:4443")
+            .unwrap()
+            .host_str(),
+        Some("[::1]")
     );
     assert!(GuardedOtlpLimits::default().validate().is_ok());
     assert!(GuardedOtlpLimits {
