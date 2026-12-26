@@ -5,7 +5,8 @@
 //! ## Ownership
 //! This module owns transport-neutral helpers for MCP operations that support
 //! `PaginatedRequestParams`, such as `tools/list`, `resources/list`,
-//! `resources/templates/list`, and `prompts/list`.
+//! `resources/templates/list`, and `prompts/list`. Complete collection and bounded
+//! incremental walking have separate receipt semantics.
 //!
 //! ## Non-ownership
 //! This module does not choose a product's page size, sort order, visibility
@@ -742,6 +743,38 @@ mod tests {
             cursor: "start".into(), progress: PageWalkProgress::default()
         }));
         assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn incremental_walk_fetch_failure_retains_only_completed_callback_progress() {
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
+        let mut requested = Vec::new();
+        let mut processed = Vec::new();
+        let result = poll_ready(walk_paginated_list(
+            ListDrainLimits::new(3, 10),
+            None,
+            |cursor| {
+                requested.push(cursor.clone());
+                std::future::ready(if cursor.is_none() {
+                    Ok(FetchedListPage::<u8>::new(vec![], Some("later".into())))
+                } else {
+                    Err("read failed")
+                })
+            },
+            |items| {
+                processed.push(items);
+                Ok::<_, &str>(())
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(PageWalkError::Fetch {
+                error: "read failed",
+                progress: PageWalkProgress { pages: 1, items: 0 },
+            })
+        );
+        assert_eq!(requested, vec![None, Some("later".into())]);
+        assert_eq!(processed, vec![Vec::<u8>::new()]);
     }
 
     #[test]
