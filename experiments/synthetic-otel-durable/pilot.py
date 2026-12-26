@@ -127,9 +127,26 @@ def sum_metric(data, fragment):
     return sum(value for key, value in data.items() if fragment in key)
 
 
-def ready():
-    return pilot.wait_until(lambda: pilot.req(pilot.OTLP + "/v1/logs", "POST",
-        {"resourceLogs":[]}, auth=False)[0] == 200, "mTLS collector ready", 40)
+def ready(cid, maddr):
+    # Verify actual receiver TLS and expose the bounded status on failure.
+    last = "not tried"
+    def check():
+        nonlocal last
+        try:
+            metrics(maddr)
+            code, _ = pilot.req(pilot.OTLP + "/v1/logs", "POST",
+                                {"resourceLogs":[]}, auth=False)
+            last = f"HTTP {code}"
+            return code == 200
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+            last = f"{type(error).__name__}: {pilot.safe(str(error))[:200]}"
+            return False
+    try:
+        return pilot.wait_until(check, "mTLS collector ready", 40)
+    except AssertionError:
+        state = docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", cid)
+        print(f"Collector readiness diagnostic: {state}; last={last}", flush=True)
+        raise
 
 
 def backend_ready():
@@ -263,7 +280,7 @@ def main():
     require("__" not in config, "unexpected unresolved render placeholder")
     cid, maddr, qdir = start_collector(pilot.COLLECTOR, config, queue, tls_dir, ip1, collector_image)
     pilot.HTTP = opener(ca_dir, client="client")
-    ready()
+    ready(cid, maddr)
     cert_negative(pilot.OTLP, opener(ca_dir), "missing client certificate")
     cert_negative(pilot.OTLP, opener(ca_dir, client="badclient"), "untrusted client CA")
     cert_negative(pilot.OTLP, opener(ca_dir, trust="wrong", client="client"), "untrusted server CA")
@@ -316,7 +333,7 @@ def main():
     require(int(command("sudo","du","-s",str(qdir)).split()[0])>0,"queue storage absent")
     docker("kill","--signal","KILL",cid)
     docker("start",cid)
-    ready()
+    ready(cid, maddr)
     after=metrics(maddr)
     print(json.dumps({"queue_after_restart":after},sort_keys=True),flush=True)
     docker("start",bid)
@@ -332,7 +349,7 @@ def main():
         "num_consumers: 2","num_consumers: 1",1).replace("max_elapsed_time: 30m","max_elapsed_time: 4s",1).replace(
         "timeout: 5s\n    sending_queue:","timeout: 1s\n    sending_queue:",1)
     cid2,maddr2,_q=start_collector(pilot.COLLECTOR+"-overflow",tiny,queue,tls_dir,ip2,collector_image)
-    ready()
+    ready(cid2, maddr2)
     docker("pause",bid)
     over,_s,_b=pilot.make_facts(2000,80)
     add_schema(over,[])
