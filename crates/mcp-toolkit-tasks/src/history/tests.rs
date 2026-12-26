@@ -336,8 +336,11 @@ async fn concurrent_records_publish_in_authorized_readback_order() {
     let authority = std::sync::Arc::new(test_authority());
     let principal = TaskPrincipal::new("race-owner").expect("principal");
     let task = authority
-        .spawn_for_principal(principal.clone(), TaskOptions::default(), |_ctx| {
-            Box::pin(async { std::future::pending().await })
+        .spawn_for_principal(principal.clone(), TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                ctx.cancelled().await;
+                Err(rmcp::task_manager::TaskExit::Cancelled)
+            })
         })
         .expect("task");
     let task_id = task.task_id;
