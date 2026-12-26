@@ -1,20 +1,35 @@
 # Current MCP Baseline
 
-Baseline verified against the workspace manifests and lockfile: 2026-11-06.
+Workspace source identity rechecked 2026-12-26; prior qualification baseline
+recorded 2026-11-06.
 
-The workspace pins `rmcp` and `rmcp-macros` to `3.9.0`, with a maintained
-source override described below. [SDK PR #8](https://github.com/sednalabs/rust-sdk/pull/8)
-is the new candidate; [PR #330](https://github.com/sednalabs/mcp-toolkit-rs/pull/330)
+The workspace pins `rmcp` and `rmcp-macros` to `3.17.0`, with a maintained
+source override described below. [SDK PR #12](https://github.com/sednalabs/rust-sdk/pull/12)
+qualifies the retained source; [PR #330](https://github.com/sednalabs/mcp-toolkit-rs/pull/330)
 records the previous 3.8 qualification, not proof for this source. The protocol baseline remains
 [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning);
 an SDK release number does not change the protocol date.
 
 The workspace patches `rmcp` and `rmcp-macros` to maintained SDK revision
-[`31e83f4f752001d2afc386254a4d17b5eab5f419`](https://github.com/sednalabs/rust-sdk/commit/31e83f4f752001d2afc386254a4d17b5eab5f419)
-on top of the complete `3.9.0` release. The carry retains duplicate-`Origin`
+[`8e189709e96ebb8ff99b6ae776060aad98166b99`](https://github.com/sednalabs/rust-sdk/commit/8e189709e96ebb8ff99b6ae776060aad98166b99)
+on top of the complete `3.17.0` release. The carry retains duplicate-`Origin`
 rejection, strict serialized `Origin` parsing, and current-protocol no-SSE-replay
-behavior that the official release does not supply. This is not the unmodified
-official SDK.
+behavior that the official release does not supply. It also retains the typed
+optional Events model (without dropping upstream unknown capabilities) and
+boxes large dispatcher futures. This is not the unmodified official SDK.
+The core crate selects upstream default features explicitly without `chrono`;
+3.17.0 uses `jiff` for internal clock and wire-time formatting. The old local
+time implementation is not carried. The path-scoped portable-core CI checks
+the Android core dependency graph for absence of `chrono` and runs
+`cargo check` for `aarch64-linux-android`; it does not link or certify an Android
+application.
+The official [rmcp 3.17.0 release](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.17.0)
+was published 2026-12-22 (source `e447c074e8391165a9dc4e4c6ce27768cb9f3696`).
+The SDK [qualification run](https://github.com/sednalabs/rust-sdk/actions/runs/51897622966)
+passed all 13 native gates for the exact maintained source. SDK PR #12 landed
+as `b419ff40a24414f2565b8b3a7b7a168e0b9958d4`; the toolkit pins its qualified
+parent revision above, not the later merge. This does not by itself qualify
+the toolkit workspace or any downstream deployment.
 The toolkit workspace can therefore validate and consume that exact source
 revision. Cargo patch tables are root-workspace-local: a consumer of toolkit
 crates does not inherit this override. Consumers that need the correction must
@@ -40,7 +55,7 @@ the current result discriminator is not added to legacy tool results.
 | Domain behavior | Toolkit contract and pattern manifests cover transport, schemas, and selected auth/release evidence. | Each downstream repository must retest its own domain contracts against the candidate revision. | `postgres-mcp` retains ownership of SQL policy and database behavior while consuming the shared transport baseline. |
 | Dependency follow-up | `rustls 0.23.46` is included; PostgreSQL floor is raised. | Further OpenTelemetry, JSON Schema, and general dependency refreshes remain separately gated; no blind `reqwest`/`jsonwebtoken` refresh. | Downstreams receive a bounded SDK migration rather than unrelated policy or dependency churn. |
 
-No row above asserts that hosted checks have passed. Toolkit acceptance requires
+No row above asserts that this SDK upgrade has passed hosted checks. Toolkit acceptance requires
 hosted evidence bound to its repository, exact head SHA, workflow/run identity,
 and lockfile. Downstream adoption is separate and additionally binds the
 consumer revision; toolkit validation alone does not prove it.
@@ -64,8 +79,10 @@ must not be used to bypass those checks or any normal authorization decision.
 ## Optional extensions and client contracts
 
 The [official extension registry](https://modelcontextprotocol.io/extensions/overview)
-currently marks MCP Apps stable, and Tasks and Skills beta. They remain opt-in;
-upgrading RMCP does not advertise them or prove client support. RMCP 3.9 adds
+currently marks MCP Apps and the two authorization extensions stable, and
+Tasks, Skills, Server Cards and Events beta. Official Events is distinct from
+the existing host-specific ChatGPT Events surface. They remain opt-in;
+upgrading RMCP does not advertise them or prove client support. RMCP 3.9 introduced
 Skills types, manifest-boundary checks and negotiated handlers. Toolkit exposes
 those upstream types rather than introducing a parallel protocol model.
 
