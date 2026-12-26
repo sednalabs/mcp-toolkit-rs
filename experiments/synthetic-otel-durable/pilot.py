@@ -195,12 +195,30 @@ def main():
     TMP.chmod(0o700)
     backend_image = pilot.pinned_image(OO)
     collector_image = pilot.pinned_image(OTEL)
-    network_id = docker("network", "create", "--internal", pilot.NETWORK)
+    # Docker requires explicit IPAM for fixed addresses used in the test TLS SANs.
+    # Avoid overlap with all existing IPv4 routes and Docker networks.
+    used = []
+    for route in json.loads(command("ip", "-j", "-4", "route", "show")):
+        dst = route.get("dst")
+        if dst and dst != "default":
+            used.append(ipaddress.ip_network(dst, strict=False))
+    for existing in docker("network", "ls", "-q").splitlines():
+        for cfg in json.loads(docker("network", "inspect", "--format",
+                                     "{{json .IPAM.Config}}", existing)) or []:
+            if cfg.get("Subnet") and ":" not in cfg["Subnet"]:
+                used.append(ipaddress.ip_network(cfg["Subnet"], strict=False))
+    selected = next((candidate for candidate in
+                     (ipaddress.ip_network(f"172.{a}.{b}.0/24")
+                      for a in range(28, 32) for b in range(32, 256))
+                     if not any(candidate.overlaps(u) for u in used)), None)
+    require(selected is not None, "no unused synthetic private subnet")
+    network_id = docker("network", "create", "--internal", "--subnet",
+                        str(selected), pilot.NETWORK)
     require(bool(re.fullmatch(r"[0-9a-f]{64}", network_id)), "invalid pilot-created network ID")
     pilot.OWNED_NETWORK = network_id
     configs = json.loads(docker("network", "inspect", "--format", "{{json .IPAM.Config}}", network_id))
     subnet = next(ipaddress.ip_network(c["Subnet"]) for c in configs if "Subnet" in c and ":" not in c["Subnet"])
-    require(subnet.num_addresses > 32, "insufficient private subnet")
+    require(subnet == selected, "unexpected private subnet")
     ip1, ip2 = subnet.network_address + 10, subnet.network_address + 11
     ca_dir, tls_dir, queue, data = [TMP / p for p in ("host-certs","collector-tls","queue","backend")]
     for p in (ca_dir, tls_dir, queue, data):
