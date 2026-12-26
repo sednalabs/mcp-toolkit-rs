@@ -128,7 +128,7 @@ fn disposition(value: QueueDisposition) -> &'static str {
 
 fn percentile(sorted: &[u128], p: usize) -> u128 {
     // Non-empty sorted sample, nearest-rank percentile.
-    sorted[(p * sorted.len()).div_ceil(100) - 1]
+    sorted[(p.clamp(1, 100) * sorted.len()).div_ceil(100) - 1]
 }
 
 fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
@@ -310,7 +310,9 @@ mod tests {
         let id = request_id(0x0123_4567_89ab, 42);
         assert_eq!(id, "01234567-89ab-4abc-8def-00000000002a");
         assert!(RequestCorrelationId::parse(&id).is_ok());
+        assert_eq!(percentile(&[1, 2, 3, 4], 0), 1);
         assert_eq!(percentile(&[1, 2, 3, 4], 50), 2);
+        assert_eq!(percentile(&[1, 2, 3, 4], 101), 4);
         assert_eq!(percentile(&[1, 2, 3, 4], 95), 4);
         assert_eq!(
             ToolLabelRegistry::default()

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local synthetic CLI qualification; no real endpoint, credential or data."""
+import http.client
 import http.server
 import json
 import os
@@ -67,10 +68,10 @@ class Fixture(http.server.ThreadingHTTPServer):
         self.delay_logs_seconds = 0.0
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        # Python >=3.10 uses a secure server minimum with no fixed maximum.
+        # An explicit CA prevents implicit default trust for this fixture.
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=str(ca))
         tls.load_cert_chain(root / "server.pem", root / "server.key")
-        tls.load_verify_locations(cafile=ca)
         tls.verify_mode = ssl.CERT_REQUIRED
         self.socket = tls.wrap_socket(self.socket, server_side=True)
 
@@ -90,7 +91,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path not in ("/v1/logs", "/v1/metrics"):
             self.send_error(404)
             return
-        n = int(self.headers.get("Content-Length", "0"))
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_error(400)
+            return
         if not 0 < n <= 1024 * 1024 or self.headers.get("Content-Type") != "application/x-protobuf":
             self.send_error(400)
             return
@@ -145,7 +150,23 @@ def cli(binary, mode, prefix, count, config=None, expect=0, tool="synthetic.fixt
 
 
 def main():
-    binary = Path(sys.argv[1]).resolve(strict=True)
+    if sys.version_info < (3, 10):
+        raise SystemExit("Python >=3.10 is required for secure fixture defaults")
+    # create_default_context can otherwise enable TLS key logging from the
+    # ambient environment. Refuse presence without inspecting its value.
+    if "SSLKEYLOGFILE" in os.environ:
+        raise SystemExit("ambient TLS key logging refused")
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: qualify_synthetic_otlp_cli.py debug|release")
+    repo = Path(__file__).resolve().parents[1]
+    if sys.argv[1] == "debug":
+        binary = repo / "target/debug/examples/synthetic_otlp_acceptance"
+    elif sys.argv[1] == "release":
+        binary = repo / "target/release/examples/synthetic_otlp_acceptance"
+    else:
+        raise SystemExit("invalid fixture build profile")
+    if not binary.is_file():
+        raise SystemExit("known fixture build missing")
     # The only network receiver is the explicit ephemeral local TLS fixture.
     with tempfile.TemporaryDirectory(prefix="synthetic-otel-cli-") as tmp:
         root = Path(tmp)
@@ -163,6 +184,24 @@ def main():
             }
             config.write_text(json.dumps(values), encoding="utf8")
             config.chmod(0o600)
+
+            # Malformed length is rejected before any synthetic fact receipt.
+            client_tls = ssl.create_default_context(cafile=str(ca))
+            client_tls.load_cert_chain(str(identity))
+            invalid_length = http.client.HTTPSConnection(
+                "127.0.0.1", server.server_port, context=client_tls, timeout=5
+            )
+            try:
+                invalid_length.request(
+                    "POST", "/v1/logs", body=b"{}",
+                    headers={"Content-Length": "invalid", "Content-Type": "application/x-protobuf"},
+                )
+                response = invalid_length.getresponse()
+                assert response.status == 400
+                response.read()
+            finally:
+                invalid_length.close()
+            assert server.receipts == []
 
             off = cli(binary, "off", "000000000001", 4)
             assert off["local_success"] and off["local_stats"] is None
