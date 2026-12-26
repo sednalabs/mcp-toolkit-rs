@@ -222,7 +222,7 @@ def schema(stream, kind):
 def main():
     # Fetch the official stable release tags, resolve actual immutable registry
     # digests, and execute only those digests. No private registry credentials.
-    oo = pinned_image("public.ecr.aws/zinclabs/openobserve:v1.3.0")
+    oo = pinned_image("openobserve/openobserve:v1.3.0")
     collector = pinned_image("ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0")
     docker("network", "create", "--internal", NETWORK)
     require(docker("network", "inspect", "--format", "{{.Internal}}", NETWORK) == "true", "network not internal")
