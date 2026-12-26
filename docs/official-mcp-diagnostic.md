@@ -9,10 +9,10 @@ statement that every consumer or deployment conforms.
 
 - Referee: [conformance v0.2.0](https://github.com/modelcontextprotocol/conformance/releases/tag/v0.2.0),
   commit [42652fa](https://github.com/modelcontextprotocol/conformance/commit/42652fa94e5797dab97380c765564ecb2d4ccbbe).
-- SDK fixture: the currently pinned public RMCP 3.9.0 fork commit
-  [2ba02e7](https://github.com/sednalabs/rust-sdk/commit/2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7),
+- SDK fixture: the currently pinned public RMCP 3.17.0 qualified fork commit
+  [8e18970](https://github.com/sednalabs/rust-sdk/commit/8e189709e96ebb8ff99b6ae776060aad98166b99),
   `conformance/src/bin/server.rs`, Git blob
-  `6ceddfedfd6cc73cca2a115ad33cb4bc86551d24`.
+  `ac28ab9d9fb1cedb45146b3a12e879f7349204e2`.
 - Protocol requirement set: `requirements/2026-07-28.yaml` from the pinned
   referee, Git blob `b0c4f8560429e8f4b6c89833cc0b35405bc004ff`.
 
@@ -35,8 +35,8 @@ to the toolkit to run this fixture. The actual before/after lockfiles and
 the generated source digest are retained as public synthetic evidence.
 
 Do not silently update the source pins when upgrading RMCP. The generated
-fixture currently matches the public retained toolkit fork, not unmodified
-upstream 3.17.0. Change the explicit pins only with the SDK adoption review;
+fixture matches the public qualified 3.17.0 fork, not unmodified upstream.
+Change the explicit pins only with the SDK adoption review;
 revalidate the source substitution and lock identity invariant at that
 exact revision. This lane does not purport to qualify an untested newer SDK.
 
@@ -65,8 +65,8 @@ lane does not qualify the full historical stateful server suite.
 The workflow is targeted to edits of its own implementation and can be
 dispatched explicitly. It is not a new required merge check across all
 toolkit edits. The two-revision smoke and native protocol/transport tests
-remain complementary recurring coverage. Once the SDK upgrade is ready,
-run this lane at the exact candidate before broadening required CI policy.
+remain complementary recurring coverage. At every SDK adoption, run this
+lane at the exact candidate before broadening required CI policy.
 
 ## Reproduction
 

@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: sednalabs/rust-sdk
-          ref: 2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7
+          ref: 8e189709e96ebb8ff99b6ae776060aad98166b99
           path: .official-diagnostic-sdk
           persist-credentials: false
           fetch-depth: 1
@@ -53,7 +53,7 @@ jobs:
           fixture="$RUNNER_TEMP/official-legacy-diagnostic-fixture"
           result="$RUNNER_TEMP/official-legacy-diagnostic-results"
           mkdir -p "$fixture" "$result"
-          test "$(git -C .official-diagnostic-sdk rev-parse HEAD)" = 2ba02e79829d90f08fa7b6588f6b94a2eb85d0a7
+          test "$(git -C .official-diagnostic-sdk rev-parse HEAD)" = 8e189709e96ebb8ff99b6ae776060aad98166b99
           git rev-parse HEAD > "$result/toolkit-source.txt"
           git -C .official-diagnostic-sdk rev-parse HEAD > "$result/sdk-source.txt"
           git archive HEAD | tar -x -C "$fixture"
