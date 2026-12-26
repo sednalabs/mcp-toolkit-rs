@@ -185,6 +185,21 @@ does not authenticate an actor or authorize a tool. Services that require
 actor-bound sessions must derive a stronger service-owned authority marker after
 authentication and session binding.
 
+## Process-local tokens
+
+`opaque_token::OpaqueTokenStore` needs no transport feature. Bind tokens to
+trusted session and principal identifiers; absent identifiers are not an
+authentication check. Use `consume` for one-shot reservations, and restore
+only when the original operation is known not to have taken effect. Neither
+consumption nor restoration is durable across restarts or shared across nodes.
+
+`new` evicts the oldest live record at capacity. Use `reject_when_full` when
+existing tokens must survive pressure: it rejects creation and restoration
+over the entry or aggregate logical byte limit. The charge combines a
+caller-supplied payload measurement with the UTF-8 lengths of both bindings.
+It is not a heap limit. Keep stored payload sizes stable; consumed reservations
+are outside the store budget and must be bounded separately by the caller.
+
 ## Public pieces
 
 The current composition surface includes:
