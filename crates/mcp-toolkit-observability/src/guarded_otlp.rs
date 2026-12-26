@@ -212,7 +212,9 @@ fn build_client(
         .tls_backend_rustls()
         .tls_certs_only([ca])
         .identity(identity)
-        .tls_version_min(reqwest::tls::Version::TLS_1_2)
+        // reqwest v0.13.5 src/async_impl/client.rs filters rustls ALL_VERSIONS
+        // by >= min; rustls 0.23.46 versions.rs permits both supported versions.
+        .tls_version_min(reqwest::tls::Version::TLS_1_2) // DevSkim: ignore DS440000 minimum only; no maximum
         .tls_sslkeylogfile(false)
         .https_only(true)
         .http1_only()
@@ -355,7 +357,9 @@ impl Transport {
                 match build_client(ca, identity, limits) {
                     Ok(client) => {
                         if init_tx.send(Ok(())).is_ok() {
-                            while let Ok(job) = receiver.recv() {
+                            loop {
+                                let received = receiver.recv();
+                                let Ok(job) = received else { break };
                                 let result = match job.payload {
                                     Some(payload) => send_once(
                                         &client,

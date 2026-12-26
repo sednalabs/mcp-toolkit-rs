@@ -92,7 +92,7 @@ fn ping(id: u64) -> Value {
 }
 
 #[test]
-fn configured_stdio_limit_drops_one_frame_and_preserves_the_next() {
+fn configured_stdio_limit_rejects_oversized_frames_and_preserves_the_next() {
     for capped in [true, false] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_curated-stdio-intent-server"));
         command
@@ -119,6 +119,14 @@ fn configured_stdio_limit_drops_one_frame_and_preserves_the_next() {
             assert_eq!(msg["id"], id);
             assert!(msg["result"].is_object(), "{msg}");
             msg
+        };
+        let rejected = |id| {
+            let msg = receive.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(msg["id"], id);
+            assert_eq!(msg["error"]["code"], -32600);
+            assert_eq!(msg["error"]["message"], "Invalid request");
+            assert!(msg["error"].get("data").is_none(), "{msg}");
+            assert!(msg.get("result").is_none(), "{msg}");
         };
 
         let init = packet(json!({
@@ -152,19 +160,32 @@ fn configured_stdio_limit_drops_one_frame_and_preserves_the_next() {
         );
         assert_eq!(over_boundary.len(), LIMIT + 1);
         input.write_all(over_boundary.as_bytes()).unwrap();
-        if !capped {
+        if capped {
+            rejected(5);
+        } else {
             reply(5);
         }
 
         // Valid JSON-RPC, larger than a transport read chunk. It must not be
-        // parsed or echoed under the cap, but the identical request works
+        // dispatched or echoed under the cap, but the identical request works
         // with the untouched default. Then verify recovery on the next line.
         let oversized = packet(json!({
             "jsonrpc":"2.0","id":3,"method":"ping",
             "params":{"_meta":{"test":MARKER.repeat(1024)}}
         }));
         input.write_all(oversized.as_bytes()).unwrap();
-        if !capped {
+        if capped {
+            rejected(3);
+            // A request with its ID beyond the bounded prefix cannot safely
+            // receive a correlated error. It must not execute or get a reply.
+            let late_id = format!(
+                r#"{{"jsonrpc":"2.0","method":"ping","params":{{"_meta":{{"test":"{}"}}}},"id":6}}"#,
+                MARKER.repeat(1024)
+            );
+            assert!(late_id.find(r#""id":6"#).unwrap() > LIMIT);
+            input.write_all(late_id.as_bytes()).unwrap();
+            input.write_all(b"\n").unwrap();
+        } else {
             reply(3);
         }
         input.write_all(packet(ping(4)).as_bytes()).unwrap();
@@ -178,7 +199,7 @@ fn configured_stdio_limit_drops_one_frame_and_preserves_the_next() {
         assert!(!stderr.contains(MARKER));
         assert!(
             stderr.len() <= 1024,
-            "excessive diagnostics for two discarded lines"
+            "excessive diagnostics for discarded lines"
         );
     }
 }

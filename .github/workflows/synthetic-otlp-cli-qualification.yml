@@ -23,3 +23,23 @@ jobs:
           cargo clippy --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --example synthetic_otlp_acceptance -- -D warnings
           python3 scripts/qualify_synthetic_otlp_cli.py target/debug/examples/synthetic_otlp_acceptance
           git diff --exit-code -- Cargo.lock
+      - name: Build and qualify portable public synthetic binary
+        run: |
+          cargo build --locked --release -p mcp-toolkit-observability --no-default-features --features guarded-otlp --example synthetic_otlp_acceptance
+          python3 scripts/qualify_synthetic_otlp_cli.py target/release/examples/synthetic_otlp_acceptance
+          mkdir -p "${RUNNER_TEMP}/synthetic-otlp-cli-artifact"
+          cp target/release/examples/synthetic_otlp_acceptance "${RUNNER_TEMP}/synthetic-otlp-cli-artifact/"
+          cd "${RUNNER_TEMP}/synthetic-otlp-cli-artifact"
+          sha256sum synthetic_otlp_acceptance > SHA256SUMS
+          printf 'source_commit=%s\n' "${GITHUB_SHA}" > BUILD-RECEIPT.txt
+          rustc --version >> BUILD-RECEIPT.txt
+          git -C "${GITHUB_WORKSPACE}" hash-object Cargo.lock >> BUILD-RECEIPT.txt
+          file synthetic_otlp_acceptance >> BUILD-RECEIPT.txt
+          ldd synthetic_otlp_acceptance >> BUILD-RECEIPT.txt
+      - name: Upload public synthetic binary and exact build receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: synthetic-otlp-cli-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/synthetic-otlp-cli-artifact/
+          retention-days: 1
+          if-no-files-found: error

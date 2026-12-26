@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 const MAX_CONFIG_BYTES: usize = 8192;
 const MAX_PEM_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 64;
+const FALLBACK_FIXTURE_NAME: &str = "synthetic.unregistered";
 
 fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
     // Caller-owned private regular fixture files, not hostile filesystem paths.
@@ -147,8 +148,9 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
     }
 
     let tool = &args[3];
-    if !synthetic_label(tool) {
-        return Err("fixture tool label must be synthetic");
+    let fallback = tool == "_OTHER";
+    if !fallback && !synthetic_label(tool) {
+        return Err("fixture tool label must be synthetic or the generic fallback");
     }
     let runtime = if networked {
         Some(fixture_runtime(Path::new(&args[4]))?)
@@ -156,8 +158,19 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
         // Off does not read any endpoint/TLS config or initialize an exporter.
         None
     };
-    let registry = ToolLabelRegistry::new([tool.as_str()])
-        .map_err(|_| "invalid synthetic tool registration")?;
+    // The generic fallback is exercised by a fixed fictional unregistered
+    // name, never by registering the output bucket or accepting raw input.
+    let registry = if fallback {
+        ToolLabelRegistry::default()
+    } else {
+        ToolLabelRegistry::new([tool.as_str()])
+            .map_err(|_| "invalid synthetic tool registration")?
+    };
+    let requested = if fallback {
+        FALLBACK_FIXTURE_NAME
+    } else {
+        tool
+    };
     let mut timings = Vec::with_capacity(count);
     let mut receipts = Vec::with_capacity(count);
     let wall = Instant::now();
@@ -169,7 +182,7 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
             InvocationRole::Server,
             TransportMode::Stdio,
         );
-        let invocation = Invocation::tool_call(context, &registry, tool);
+        let invocation = Invocation::tool_call(context, &registry, requested);
         let attempt = invocation
             .start_attempt()
             .ok_or("fictional attempt construction failed")?
@@ -287,6 +300,12 @@ mod tests {
         assert!(RequestCorrelationId::parse(&id).is_ok());
         assert_eq!(percentile(&[1, 2, 3, 4], 50), 2);
         assert_eq!(percentile(&[1, 2, 3, 4], 95), 4);
+        assert_eq!(
+            ToolLabelRegistry::default()
+                .resolve(FALLBACK_FIXTURE_NAME)
+                .as_str(),
+            "_OTHER"
+        );
     }
 
     #[test]
@@ -297,6 +316,8 @@ mod tests {
         assert!(report["local_stats"].is_null());
         assert_eq!(report["fictional_receipts"].as_array().unwrap().len(), 2);
         assert_eq!(report["fictional_receipts"][0]["attempt_queue"], "disabled");
+        let fallback_args = ["off", "0123456789ac", "1", "_OTHER"].map(str::to_owned);
+        assert!(benchmark(&fallback_args).unwrap().1);
         assert!(
             benchmark(&["off", "0123456789ab", "65", "synthetic.fixture"].map(str::to_owned))
                 .is_err()

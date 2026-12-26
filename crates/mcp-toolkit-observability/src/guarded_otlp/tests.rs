@@ -148,7 +148,7 @@ mod native_tls {
     use std::thread::JoinHandle;
 
     struct Pki {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         ca: Vec<u8>,
         wrong_ca: Vec<u8>,
         identity: Vec<u8>,
@@ -262,8 +262,24 @@ mod native_tls {
         identity.extend(bytes(p, "client.key"));
         let mut wrong_identity = bytes(p, "wrong-client.crt");
         wrong_identity.extend(bytes(p, "wrong-client.key"));
+        let server = server_config(p, &ca, rustls::DEFAULT_VERSIONS);
+        Pki {
+            dir,
+            ca,
+            wrong_ca,
+            identity,
+            wrong_identity,
+            server,
+        }
+    }
+
+    fn server_config(
+        p: &Path,
+        ca: &[u8],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<ServerConfig> {
         let mut roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_slice_iter(&ca) {
+        for cert in CertificateDer::pem_slice_iter(ca) {
             roots.add(cert.unwrap()).unwrap();
         }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -276,19 +292,12 @@ mod native_tls {
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(&bytes(p, "server.key")).unwrap();
         let server = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(versions)
             .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(chain, key)
             .unwrap();
-        Pki {
-            _dir: dir,
-            ca,
-            wrong_ca,
-            identity,
-            wrong_identity,
-            server: Arc::new(server),
-        }
+        Arc::new(server)
     }
 
     #[derive(Clone)]
@@ -364,6 +373,9 @@ mod native_tls {
     }
     impl Server {
         fn start(pki: &Pki, reply: Reply) -> Self {
+            Self::start_with_config(pki.server.clone(), reply)
+        }
+        fn start_with_config(config: Arc<ServerConfig>, reply: Reply) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -373,10 +385,10 @@ mod native_tls {
             let records = requests.clone();
             let accepted = Arc::new(AtomicUsize::new(0));
             let a = accepted.clone();
-            let config = pki.server.clone();
             let worker = thread::spawn(move || {
                 while !s.load(Ordering::Acquire) {
-                    match listener.accept() {
+                    let accepted = listener.accept();
+                    match accepted {
                         Ok((socket, _)) => {
                             a.fetch_add(1, Ordering::Relaxed);
                             socket
@@ -485,6 +497,23 @@ mod native_tls {
         ex.metrics
             .shutdown_with_timeout(Duration::from_secs(5))
             .unwrap();
+    }
+
+    #[test]
+    fn minimum_protocol_floor_preserves_supported_version_agility() {
+        let p = pki();
+        // The locked rustls versions.rs lists exactly both modern supported
+        // versions. Exercise each as the receiver's only permitted version.
+        assert_eq!(rustls::ALL_VERSIONS.len(), 2);
+        for version in rustls::ALL_VERSIONS {
+            let config = server_config(p.dir.path(), &p.ca, std::slice::from_ref(version));
+            let server = Server::start_with_config(config, Reply::ok());
+            let ex = build(&p, &server, Default::default());
+            assert_eq!(ex.logs.transport.submit(Some(vec![])), Ok(()));
+            assert_eq!(ex.metrics.transport.submit(Some(vec![])), Ok(()));
+            assert_eq!(server.count(), 2);
+            finish(ex);
+        }
     }
 
     #[test]
@@ -808,7 +837,7 @@ mod native_tls {
     #[test]
     fn ambient_config_and_proxy_in_isolated_child() {
         for key in AMBIENT_KEYS {
-            let mut child = Command::new(std::env::current_exe().unwrap());
+            let mut child = Command::new("/proc/self/exe");
             for name in AMBIENT_KEYS {
                 child.env_remove(name);
             }
@@ -825,8 +854,13 @@ mod native_tls {
         }
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         proxy.set_nonblocking(true).unwrap();
-        let addr = format!("http://{}", proxy.local_addr().unwrap());
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        // Construct a genuine loopback cleartext proxy for the negative
+        // control; the guarded client must never attempt a connection to it.
+        let mut proxy_url =
+            Url::parse(&format!("https://{}", proxy.local_addr().unwrap())).unwrap();
+        proxy_url.set_scheme("http").unwrap();
+        let addr = proxy_url.as_str();
+        let mut child = Command::new("/proc/self/exe");
         for name in AMBIENT_KEYS {
             child.env_remove(name);
         }
@@ -836,12 +870,12 @@ mod native_tls {
                 "guarded_otlp::tests::native_tls::ambient_proxy_child",
                 "--ignored",
             ])
-            .env("HTTPS_PROXY", &addr)
-            .env("HTTP_PROXY", &addr)
-            .env("ALL_PROXY", &addr)
-            .env("https_proxy", &addr)
-            .env("http_proxy", &addr)
-            .env("all_proxy", &addr)
+            .env("HTTPS_PROXY", addr)
+            .env("HTTP_PROXY", addr)
+            .env("ALL_PROXY", addr)
+            .env("https_proxy", addr)
+            .env("http_proxy", addr)
+            .env("all_proxy", addr)
             .env("NO_PROXY", "")
             .env("no_proxy", "")
             .status()

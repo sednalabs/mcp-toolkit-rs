@@ -89,8 +89,11 @@ impl StdioServerBuilder {
     /// Overrides RMCP's incoming stdio frame limit in bytes, including the LF.
     ///
     /// With no override, RMCP's existing default remains in force. A longer
-    /// incoming line is discarded without a JSON-RPC response, and reading
-    /// resumes at the next line. Passing `usize::MAX` is effectively unbounded.
+    /// incoming line is discarded, and reading resumes at the next line.
+    /// RMCP may return a generic Invalid Request error for a request ID safely
+    /// recoverable from a bounded prefix; uncorrelatable oversized requests
+    /// are discarded without a response. Passing `usize::MAX` is effectively
+    /// unbounded.
     /// This does not limit outgoing messages.
     #[must_use]
     pub fn with_max_line_length(mut self, max_line_length: NonZeroUsize) -> Self {

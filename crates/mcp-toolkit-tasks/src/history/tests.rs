@@ -219,3 +219,207 @@ async fn terminal_reread_preserves_first_monotonic_age_instant() {
         .expect("retained terminal summary");
     assert_eq!(item.terminal_at, Some(first_terminal_at));
 }
+
+fn summary(id: &str, revision: u64, state: OperationState) -> OperationSummary {
+    OperationSummary {
+        operation_id: id.to_owned(),
+        kind: OperationKind::Task,
+        state,
+        created_at: "2026-12-26T00:00:00Z".to_owned(),
+        started_at: None,
+        last_updated_at: "2026-12-26T00:00:01Z".to_owned(),
+        finished_at: state.terminal().then(|| "2026-12-26T00:00:01Z".to_owned()),
+        revision,
+    }
+}
+
+fn publish(
+    history: &OperationHistory,
+    principal: &TaskPrincipal,
+    summary: OperationSummary,
+) -> Result<OperationSummary, HistoryError> {
+    // Model publication of already-authorized snapshots in a deterministic
+    // order, without timer assumptions or manufacturing a public write API.
+    history.insert(PrincipalBoundWrite {
+        partition: principal.as_str().to_owned(),
+        summary,
+    })
+}
+
+#[test]
+fn late_and_duplicate_revisions_preserve_terminal_summary_age_and_order() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 2,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let working = summary("first", 1, OperationState::Working);
+    let terminal = summary("first", 2, OperationState::Completed);
+    let other = summary("second", 1, OperationState::Working);
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+    publish(&history, &principal, other.clone()).expect("other");
+    let age = {
+        let partitions = history.partitions.lock().expect("history lock");
+        partitions[principal.as_str()][0].terminal_at
+    };
+    assert!(age.is_some());
+
+    assert_eq!(
+        publish(&history, &principal, working).expect("stale observation"),
+        terminal
+    );
+    assert_eq!(
+        publish(&history, &principal, terminal.clone()).expect("duplicate"),
+        terminal
+    );
+    assert_eq!(
+        history.list(&principal, 2).expect("list"),
+        vec![other, terminal.clone()]
+    );
+    let partitions = history.partitions.lock().expect("history lock");
+    assert_eq!(partitions[principal.as_str()][0].terminal_at, age);
+}
+
+#[test]
+fn conflicting_equal_revision_and_terminal_regression_fail_closed() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let terminal = summary("first", 2, OperationState::Completed);
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+
+    for conflict in [
+        summary("first", 2, OperationState::Failed),
+        summary("first", 3, OperationState::Working),
+        summary("first", 3, OperationState::Cancelled),
+    ] {
+        assert!(matches!(
+            publish(&history, &principal, conflict),
+            Err(HistoryError::InvalidSummary)
+        ));
+        assert_eq!(
+            history.get(&principal, "first").expect("retained"),
+            Some(terminal.clone())
+        );
+    }
+}
+
+#[test]
+fn higher_revision_keeps_first_terminal_age_and_can_replace_active_state() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let working = summary("first", 1, OperationState::Working);
+    let terminal = summary("first", 2, OperationState::Completed);
+    publish(&history, &principal, working).expect("working");
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+    let original_age = {
+        let partitions = history.partitions.lock().expect("history lock");
+        partitions[principal.as_str()][0].terminal_at
+    };
+    let mut updated = terminal;
+    updated.revision = 3;
+    assert_eq!(
+        publish(&history, &principal, updated.clone()).expect("newer revision"),
+        updated
+    );
+    let partitions = history.partitions.lock().expect("history lock");
+    assert_eq!(partitions[principal.as_str()][0].terminal_at, original_age);
+}
+
+#[tokio::test]
+async fn concurrent_records_publish_in_authorized_readback_order() {
+    let authority = std::sync::Arc::new(test_authority());
+    let principal = TaskPrincipal::new("race-owner").expect("principal");
+    let task = authority
+        .spawn_for_principal(principal.clone(), TaskOptions::default(), |ctx| {
+            Box::pin(async move {
+                ctx.cancelled().await;
+                Err(rmcp::task_manager::TaskExit::Cancelled)
+            })
+        })
+        .expect("task");
+    let task_id = task.task_id;
+    let history = std::sync::Arc::new(OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    }));
+    let (captured_tx, captured_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let first = {
+        let history = history.clone();
+        let authority = authority.clone();
+        let principal = principal.clone();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            history.record_with_readback(&principal, || {
+                let snapshot = authority.get_task_for_principal(&principal, &task_id)?;
+                assert_eq!(snapshot.task.status(), rmcp::model::TaskStatus::Working);
+                captured_tx.send(snapshot.revision).expect("capture signal");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release first readback");
+                Ok(snapshot)
+            })
+        })
+    };
+    let old_revision = captured_rx.await.expect("captured working snapshot");
+    assert!(matches!(
+        history.record_gate.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+    assert!(history.get(&principal, &task_id).expect("read").is_none());
+    authority
+        .cancel_task_for_principal(&principal, &task_id)
+        .expect("cancel");
+    let terminal_snapshot = authority
+        .wait(
+            &principal,
+            &task_id,
+            None,
+            Duration::from_secs(2),
+            crate::TaskWaitCondition::Terminal,
+        )
+        .await
+        .expect("terminal wait")
+        .expect("terminal snapshot");
+    assert!(terminal_snapshot.revision > old_revision);
+
+    let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+    let second = {
+        let history = history.clone();
+        let authority = authority.clone();
+        let principal = principal.clone();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            attempted_tx.send(()).expect("second attempt");
+            history.record_with_readback(&principal, || {
+                // The earlier authorized read must have published before this
+                // readback is admitted, even though RMCP is already terminal.
+                let previous = history
+                    .get(&principal, &task_id)
+                    .expect("read history")
+                    .expect("first publication");
+                assert_eq!(previous.state, OperationState::Working);
+                assert_eq!(previous.revision, old_revision);
+                authority.get_task_for_principal(&principal, &task_id)
+            })
+        })
+    };
+    attempted_rx.await.expect("second attempted");
+    release_tx.send(()).expect("release");
+    let earlier = first.await.expect("first join").expect("first record");
+    let later = second.await.expect("second join").expect("second record");
+    assert_eq!(earlier.revision, old_revision);
+    assert_eq!(later.state, OperationState::Cancelled);
+    assert!(later.revision > earlier.revision);
+    assert_eq!(
+        history.get(&principal, &task_id).expect("final history"),
+        Some(later)
+    );
+}

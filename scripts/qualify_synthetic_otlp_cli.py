@@ -60,6 +60,8 @@ class Fixture(http.server.ThreadingHTTPServer):
 
     def __init__(self, root, ca):
         self.receipts = []
+        self.fallback_receipts = []
+        self.raw_fallback_leak = False
         self.rejected = False
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
@@ -90,12 +92,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not 0 < n <= 1024 * 1024 or self.headers.get("Content-Type") != "application/x-protobuf":
             self.send_error(400)
             return
-        if len(self.rfile.read(n)) != n:
+        body = self.rfile.read(n)
+        if len(body) != n:
             self.send_error(400)
             return
         with self.server.lock:
             rejected = self.server.rejected
             self.server.receipts.append((self.path, rejected))
+            if b"_OTHER" in body:
+                self.server.fallback_receipts.append((self.path, rejected))
+            if b"synthetic.unregistered" in body:
+                self.server.raw_fallback_leak = True
         self.send_response(503 if rejected else 200)
         self.send_header("Content-Type", "application/x-protobuf")
         self.send_header("Content-Length", "0")
@@ -103,8 +110,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def cli(binary, mode, prefix, count, config=None, expect=0):
-    args = [str(binary), mode, prefix, str(count), "synthetic.fixture"]
+def cli(binary, mode, prefix, count, config=None, expect=0, tool="synthetic.fixture"):
+    args = [str(binary), mode, prefix, str(count), tool]
     if config is not None:
         args.append(str(config))
     # Explicit fictional fixture only; do not inherit ambient OTLP settings.
@@ -173,10 +180,20 @@ def main():
                 assert server.receipts.count(("/v1/metrics", False)) >= 1
                 assert all(path in ("/v1/logs", "/v1/metrics") and not rejected
                            for path, rejected in server.receipts)
+                assert not server.fallback_receipts and not server.raw_fallback_leak
+
+            fallback_off = cli(binary, "off", "000000000004", 4, tool="_OTHER")
+            assert fallback_off["local_success"] and fallback_off["local_stats"] is None
+            fallback_on = cli(binary, "on", "000000000005", 4, config, tool="_OTHER")
+            assert fallback_on["local_success"] and fallback_on["local_stats"]["logs_export_ok"] == 8
+            with server.lock:
+                assert server.fallback_receipts.count(("/v1/logs", False)) == 8
+                assert server.fallback_receipts.count(("/v1/metrics", False)) >= 1
+                assert not server.raw_fallback_leak
                 server.rejected = True
 
             # A deliberately rejecting TLS receiver, not a durable backend outage.
-            outage = cli(binary, "outage", "000000000004", 4, config)
+            outage = cli(binary, "outage", "000000000006", 4, config, tool="_OTHER")
             stats = outage["local_stats"]
             assert not outage["local_success"] and stats["submitted"] == 8
             assert stats["logs_export_ok"] == 0 and stats["logs_export_error"] > 0
@@ -185,7 +202,8 @@ def main():
                 assert any(path == "/v1/logs" and rejected for path, rejected in server.receipts)
                 assert any(path == "/v1/metrics" and rejected for path, rejected in server.receipts)
                 assert not any(path == "fixture_error" for path, _ in server.receipts)
-            print("Synthetic CLI off/config bounds/on mTLS/receiver rejection PASS; no durable receipt claim.")
+                assert not server.raw_fallback_leak
+            print("Synthetic CLI off/config bounds/on mTLS/typed fallback/receiver rejection PASS; no durable receipt claim.")
         finally:
             server.shutdown()
             server.server_close()

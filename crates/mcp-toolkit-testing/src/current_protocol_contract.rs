@@ -21,6 +21,8 @@ use http::header::CONTENT_TYPE;
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 
+use crate::current_cacheable_result_contract::nonnegative_ttl_ms;
+
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
 
 /// Required properties of one successful current-protocol `server/discover` response.
@@ -97,7 +99,9 @@ impl CurrentDiscoveryContract {
         let envelope = match content_type {
             "application/json" => serde_json::from_slice::<Value>(body)
                 .expect("modern discovery must contain valid JSON"),
-            "text/event-stream" => parse_single_sse_result(body),
+            "text/event-stream" => {
+                parse_single_sse_result(body, uses_modern_sse(&self.expected_protocol_version))
+            }
             _ => panic!("modern discovery must use JSON or SSE content type"),
         };
 
@@ -140,10 +144,8 @@ impl CurrentDiscoveryContract {
             );
         }
         assert!(
-            result
-                .get("ttlMs")
-                .is_some_and(|value| value.as_u64().is_some()),
-            "discovery must contain nonnegative integer ttlMs"
+            result.get("ttlMs").and_then(nonnegative_ttl_ms).is_some(),
+            "discovery must contain nonnegative numeric ttlMs"
         );
         assert!(
             result
@@ -172,7 +174,23 @@ impl CurrentDiscoveryContract {
     }
 }
 
-fn parse_single_sse_result(body: &[u8]) -> Value {
+// Version strings are caller expectations, not negotiated authority. The
+// current stable revision and later date-shaped modern identifiers exclude
+// resumable SSE event IDs; retain the former parser behavior for legacy IDs.
+fn uses_modern_sse(protocol_version: &str) -> bool {
+    let bytes = protocol_version.as_bytes();
+    bytes.len() == 10
+        && bytes.iter().enumerate().all(|(idx, byte)| {
+            if idx == 4 || idx == 7 {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+        && protocol_version >= "2026-07-28"
+}
+
+fn parse_single_sse_result(body: &[u8], modern: bool) -> Value {
     let text = std::str::from_utf8(body).expect("SSE discovery body must be valid UTF-8");
     let mut messages = Vec::new();
     let mut data_lines = Vec::new();
@@ -186,6 +204,10 @@ fn parse_single_sse_result(body: &[u8]) -> Value {
                 data_lines.clear();
             }
         } else {
+            assert!(
+                !modern || !(line == "id" || line.starts_with("id:")),
+                "modern MCP SSE must not include a replay event ID"
+            );
             assert!(
                 line.starts_with(':')
                     || line.starts_with("event:")
@@ -265,6 +287,54 @@ mod tests {
             contract().assert_http_response(StatusCode::OK, &headers, body.as_bytes()),
             payload
         );
+    }
+
+    #[test]
+    fn accepts_nonnegative_numeric_discovery_ttl() {
+        let headers = content_type("application/json");
+        for ttl in [json!(0.0), json!(0.5), json!(1000.25)] {
+            let mut payload = example_discovery();
+            payload["result"]["ttlMs"] = ttl;
+            contract().assert_http_response(
+                StatusCode::OK,
+                &headers,
+                payload.to_string().as_bytes(),
+            );
+        }
+        for invalid in [json!(-0.5), json!("0.5"), Value::Null] {
+            let mut payload = example_discovery();
+            payload["result"]["ttlMs"] = invalid;
+            assert!(std::panic::catch_unwind(|| {
+                contract().assert_http_response(
+                    StatusCode::OK,
+                    &headers,
+                    payload.to_string().as_bytes(),
+                )
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn modern_discovery_rejects_sse_event_ids_without_changing_legacy_parser() {
+        let payload = example_discovery();
+        let headers = content_type("text/event-stream");
+        for line in ["id: replay", "id:", "id"] {
+            let body = format!("{line}\ndata: {payload}\n\n");
+            assert!(std::panic::catch_unwind(|| {
+                contract().assert_http_response(StatusCode::OK, &headers, body.as_bytes())
+            })
+            .is_err());
+        }
+        let body = format!("id: legacy\ndata: {payload}\n\n");
+        assert_eq!(
+            super::parse_single_sse_result(body.as_bytes(), false),
+            payload
+        );
+        assert!(!super::uses_modern_sse("2025-11-25"));
+        assert!(super::uses_modern_sse("2026-07-28"));
+        assert!(super::uses_modern_sse("2027-01-01"));
+        assert!(!super::uses_modern_sse("opaque"));
     }
 
     #[test]

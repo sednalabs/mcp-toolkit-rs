@@ -1,7 +1,17 @@
 name: Guarded OTLP qualification
 on:
+  pull_request:
+    paths:
+      - "crates/mcp-toolkit-observability/**"
+      - "Cargo.lock"
+      - ".github/workflows/guarded-otlp-qualification.yml"
   push:
-    branches: [qualify/guarded-otlp-exporter]
+    branches: [main]
+    paths:
+      - "crates/mcp-toolkit-observability/**"
+      - "Cargo.lock"
+      - ".github/workflows/guarded-otlp-qualification.yml"
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -24,6 +34,7 @@ jobs:
           cargo test --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib guarded_otlp -- --nocapture
           cargo clippy --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --lib --tests -- -D warnings
           cargo tree --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --edges features -i reqwest
+          cargo tree --locked -p mcp-toolkit-observability --no-default-features --features guarded-otlp --edges features -i rustls@0.23.46
           git diff --exit-code -- Cargo.lock
       - name: Native lock receipt
         if: always()

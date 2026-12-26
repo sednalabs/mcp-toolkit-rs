@@ -30,7 +30,7 @@ exactly four nonempty strings: `origin` (explicit approved HTTPS origin),
 `ca_pem_path`, `identity_pem_path` (combined client PEM), `service_name` (synthetic-only label). Use trusted caller-owned regular private files on a non-hostile filesystem, the dedicated
 fixture CA and only a fixture certificate. The example rejects labels not
 starting with `synthetic`; the receiver's own exact identity and typed field
-policy still applies. Use the same synthetic tool label in every mode and register it in the receiver fixture's exact allowlist.
+policy still applies. Use the same synthetic tool label in every mode and register it in the receiver fixture's exact allowlist. Alternatively pass the generic `_OTHER` bucket: the example uses an empty registry and a fixed fictional unregistered name, so only the bounded fallback label is emitted. No raw requested name is accepted.
 
 JSON output contains local per-call monotonic timing percentiles (nearest rank,
 nanoseconds), equal paced workload duration, bounded-drain duration,
