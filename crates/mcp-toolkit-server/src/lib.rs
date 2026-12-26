@@ -30,6 +30,7 @@ pub mod apps_http;
 pub mod auth;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod opaque_token;
 #[cfg(feature = "operational-resources")]
 pub mod operational_resources;
 #[cfg(any(
