@@ -1,7 +1,9 @@
 # Disposable OpenTelemetry / OpenObserve OSS qualification
 
-This experiment runs synthetic fictional tool facts only on a public hosted
-runner. No real tool payload, user identities, device identifiers, repository
+This experiment is designed for a disposable public hosted runner and runs
+synthetic fictional tool facts only. It mints unique resource names, tracks
+only successfully created Docker IDs, and cleans up only those owned IDs
+(including their anonymous volumes). No real tool payload, user identities, device identifiers, repository
 credentials, or existing telemetry endpoint is read. It creates a temporary
 internal Docker network with no published ports; the host verifies the exact
 private bridge address and network membership before connecting. The backend's
@@ -20,7 +22,11 @@ the latest official release as of 26 December 2026. The run prints exact
 registry digests. The fixture uses standard OTLP HTTP from Python, Collector
 allowlists and bounded memory queue, OpenObserve SQL search and stream API.
 
-It reconciles event IDs and logical/attempt grouping after deliberate replay,
+The events illustrate a typed logical/attempt OTLP mapping, not a production
+SDK serializer: synthetic event_id is an extra replay/dedup test identifier.
+The tool label and enum values are limited to the generated fixture; physical
+attempts omit logical cache/attempt-count fields. It reconciles event IDs and
+logical/attempt grouping after deliberate replay,
 validates exact log/trace/metric lookup, verifies high-cardinality IDs are
 absent from metric labels and fictional raw/baggage markers are absent from
 backend records and schema, checks rejected unauthenticated query, tests

@@ -9,16 +9,16 @@ processors:
     log_statements:
       - keep_keys(resource.attributes, ["service.name"])
       - keep_keys(scope.attributes, [])
-      - keep_keys(log.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool_label", "outcome", "cache", "duration_ms", "attempts_started", "attempt_ordinal"])
+      - keep_keys(log.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool", "outcome", "cache", "duration_ms", "attempts_started", "attempt_ordinal"])
       - set(log.body, "synthetic_tool_fact")
     trace_statements:
       - keep_keys(resource.attributes, ["service.name"])
       - keep_keys(scope.attributes, [])
-      - keep_keys(span.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool_label", "outcome", "attempt_ordinal"])
+      - keep_keys(span.attributes, ["event_id", "request_id", "fact_kind", "role", "transport", "operation", "tool", "outcome", "attempt_ordinal"])
     metric_statements:
       - keep_keys(resource.attributes, ["service.name"])
       - keep_keys(scope.attributes, [])
-      - keep_keys(datapoint.attributes, ["role", "transport", "operation", "tool_label", "outcome"])
+      - keep_keys(datapoint.attributes, ["role", "transport", "operation", "tool", "outcome"])
   batch:
     timeout: 100ms
     send_batch_size: 256

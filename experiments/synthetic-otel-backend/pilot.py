@@ -24,14 +24,17 @@ CANARY = "FICTIONAL_RAW_MARKER_NOT_FOR_EXPORT"
 EMAIL = "pilot@example.com"
 PASSWORD = "Aa1!" + secrets.token_urlsafe(32)
 AUTH = "Basic " + base64.b64encode(f"{EMAIL}:{PASSWORD}".encode()).decode()
-NETWORK = "synthetic-otel-pilot"
-BACKEND = "synthetic-openobserve"
-COLLECTOR = "synthetic-otel-collector"
+SUFFIX = secrets.token_hex(8)
+NETWORK = "synthetic-otel-pilot-" + SUFFIX
+BACKEND = "synthetic-openobserve-" + SUFFIX
+COLLECTOR = "synthetic-otel-collector-" + SUFFIX
+OWNED_NETWORK = None
+OWNED_CONTAINERS = {}
 BASE = ""
 OTLP = ""
 HERE = Path(__file__).resolve().parent
 START_US = time.time_ns() // 1000 - 60_000_000
-METRIC_LABELS = ("role", "transport", "operation", "tool_label", "outcome")
+METRIC_LABELS = ("role", "transport", "operation", "tool", "outcome")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -72,15 +75,23 @@ def pinned_image(digest):
     return digest
 
 
+def create_owned_container(name, *args, env=None):
+    container_id = docker("create", "--name", name, *args, env=env)
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", container_id)), "invalid newly created container ID")
+    OWNED_CONTAINERS[name] = container_id
+    docker("start", container_id)
+    return container_id
+
+
 def internal_address(name, port):
-    require(docker("network", "inspect", "--format", "{{.Internal}}", NETWORK) == "true",
+    require(docker("network", "inspect", "--format", "{{.Internal}}", OWNED_NETWORK) == "true",
             "network not internal")
-    networks = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", name))
+    networks = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", OWNED_CONTAINERS[name]))
     require(set(networks) == {NETWORK}, "unexpected container network")
-    published = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Ports}}", name))
+    published = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Ports}}", OWNED_CONTAINERS[name]))
     require(not any((published or {}).values()), "published container port")
     addr = ipaddress.IPv4Address(networks[NETWORK]["IPAddress"])
-    configs = json.loads(docker("network", "inspect", "--format", "{{json .IPAM.Config}}", NETWORK))
+    configs = json.loads(docker("network", "inspect", "--format", "{{json .IPAM.Config}}", OWNED_NETWORK))
     require(any(addr in ipaddress.ip_network(c["Subnet"]) for c in configs if c.get("Subnet")),
             "address outside isolated network")
     require(any(addr in ipaddress.ip_network(cidr) for cidr in
@@ -147,8 +158,7 @@ def make_facts(first, count):
         tid = uuid.UUID(fid(n + 1)).hex
         common = {
             "request_id": fid(n + 1), "role": "server", "transport": "stdio" if n % 2 else "streamable_http",
-            "operation": "tool_call", "tool_label": "pilot_alpha" if n % 2 else "pilot_beta",
-            "cache": "not_observed",
+            "operation": "tool_call", "tool": "pilot_alpha" if n % 2 else "pilot_beta",
         }
         attempts = 2 if n % 5 == 0 else 1
         root_sid = f"{n * 4 + 1:016x}"
@@ -160,13 +170,15 @@ def make_facts(first, count):
             fact = dict(common, event_id=fid(100000 + n * 4 + ordinal), fact_kind="logical" if logical else "attempt",
                         outcome=outcome, duration_ms=2 if logical else 1)
             fact["attempts_started" if logical else "attempt_ordinal"] = attempts if logical else ordinal
+            if logical:
+                fact["cache"] = "not_observed"
             # Fictional negative controls, never real payload/baggage.
             unsafe = dict(fact, raw_payload=CANARY, baggage=CANARY)
             events.append({"timeUnixNano": str(now), "observedTimeUnixNano": str(now),
                            "severityNumber": 9, "body": {"stringValue": CANARY},
                            "traceId": tid, "spanId": sid, "attributes": attrs(unsafe)})
             span = {"traceId": tid, "spanId": sid, "name": "logical" if logical else "attempt",
-                    "kind": 2, "startTimeUnixNano": str(now - 2_000_000),
+                    "kind": 2, "startTimeUnixNano": str(now - fact["duration_ms"] * 1_000_000),
                     "endTimeUnixNano": str(now), "attributes": attrs(unsafe),
                     "status": {"code": 1 if outcome == "success" else 2}}
             if not logical:
@@ -235,15 +247,17 @@ def schema(stream, kind):
 
 
 def main():
-    global BASE, OTLP
+    global BASE, OTLP, OWNED_NETWORK
     # Publisher registry digests resolved from the exact stable releases and
     # verified in the prior native pull. No private registry credentials.
     oo = pinned_image("openobserve/openobserve@sha256:8a7a4e2ea1b7e5ca8b38291e16921ac6c141c2f7370ce45b00e0eb8225c048b9")
     collector = pinned_image("ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0")
-    docker("network", "create", "--internal", NETWORK)
-    require(docker("network", "inspect", "--format", "{{.Internal}}", NETWORK) == "true", "network not internal")
+    network_id = docker("network", "create", "--internal", NETWORK)
+    require(bool(re.fullmatch(r"[0-9a-f]{64}", network_id)), "invalid newly created network ID")
+    OWNED_NETWORK = network_id
+    require(docker("network", "inspect", "--format", "{{.Internal}}", OWNED_NETWORK) == "true", "network not internal")
     env = dict(os.environ, ZO_ROOT_USER_EMAIL=EMAIL, ZO_ROOT_USER_PASSWORD=PASSWORD)
-    docker("run", "-d", "--name", BACKEND, "--network", NETWORK, "--network-alias", "openobserve",
+    create_owned_container(BACKEND, "--network", OWNED_NETWORK, "--network-alias", "openobserve",
            "--cpus", "2", "--memory", "3g",
            "-e", "ZO_ROOT_USER_EMAIL", "-e", "ZO_ROOT_USER_PASSWORD", "-e", "ZO_LOCAL_MODE=true",
            "-e", "ZO_DATA_DIR=/data", "-e", "ZO_TELEMETRY=false", "-e", "ZO_MMDB_DISABLE_DOWNLOAD=true",
@@ -252,7 +266,7 @@ def main():
     BASE = internal_address(BACKEND, 5080)
     wait_until(lambda: req(BASE + "/healthz", auth=False)[0] == 200, "backend health")
     e = dict(os.environ, PILOT_OTLP_AUTH=AUTH)
-    docker("run", "-d", "--name", COLLECTOR, "--network", NETWORK,
+    create_owned_container(COLLECTOR, "--network", OWNED_NETWORK,
            "--cpus", "1", "--memory", "512m",
            "-e", "PILOT_OTLP_AUTH", "-v", f"{HERE / 'collector.yaml'}:/etc/otelcol-contrib/config.yaml:ro",
            collector, env=e)
@@ -329,12 +343,12 @@ def main():
     # distinguished from durable backend observation, with bounded retry queue.
     later, _, _ = make_facts(N, 12)
     late_expected = {attr_value(event, "event_id") for event in later}
-    docker("pause", BACKEND)
+    docker("pause", OWNED_CONTAINERS[BACKEND])
     try:
         otlp("logs", later, "Logs")
         time.sleep(3)
     finally:
-        docker("unpause", BACKEND)
+        docker("unpause", OWNED_CONTAINERS[BACKEND])
     recovered = all_events(expected | late_expected)
     assert_private(recovered, "recovered logs")
     # Tiny relational correctness baseline (SQLite only; not a PostgreSQL or
@@ -359,7 +373,7 @@ def main():
                       "log_batch_receiver_median_ms": sorted(timings)[len(timings)//2],
                       "log_batch_receiver_max_ms": max(timings), "exact_backend_lookup_ms": lookup_ms,
                       "sqlite_in_memory_insert_distinct_ms": sql_ms}, sort_keys=True), flush=True)
-    print(docker("stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}} {{.CPUPerc}}", BACKEND, COLLECTOR), flush=True)
+    print(docker("stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}} {{.CPUPerc}}", OWNED_CONTAINERS[BACKEND], OWNED_CONTAINERS[COLLECTOR]), flush=True)
 
 
 if __name__ == "__main__":
@@ -368,10 +382,13 @@ if __name__ == "__main__":
     except Exception as error:
         print(safe(f"Pilot failed: {error}"), file=sys.stderr)
         # No raw backend dump. Only sanitized last diagnostic lines.
-        for name in (BACKEND, COLLECTOR):
-            print(safe(docker("logs", "--tail", "12", name, check=False)), file=sys.stderr)
+        for container_id in OWNED_CONTAINERS.values():
+            print(safe(docker("logs", "--tail", "12", container_id, check=False)), file=sys.stderr)
         raise SystemExit(1)
     finally:
-        docker("unpause", BACKEND, check=False)
-        docker("rm", "-f", BACKEND, COLLECTOR, check=False)
-        docker("network", "rm", NETWORK, check=False)
+        if BACKEND in OWNED_CONTAINERS:
+            docker("unpause", OWNED_CONTAINERS[BACKEND], check=False)
+        for container_id in reversed(list(OWNED_CONTAINERS.values())):
+            docker("rm", "-f", "-v", container_id, check=False)
+        if OWNED_NETWORK is not None:
+            docker("network", "rm", OWNED_NETWORK, check=False)
