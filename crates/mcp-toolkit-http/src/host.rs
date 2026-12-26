@@ -529,10 +529,10 @@ mod tests {
     fn legacy_host_preserves_string_ports_and_empty_deny() {
         let mut headers = HeaderMap::new();
         let allowed: HashSet<String> = ["example.com".into(), "::1".into()].into();
-        for (raw, port, expected_url) in [
-            ("EXAMPLE.com:00080", "00080", "http://example.com:00080"),
-            ("example.com:65535", "65535", "http://example.com:65535"),
-            ("[::1]:00080", "00080", "http://[::1]:00080"),
+        for (raw, port, expected_authority) in [
+            ("EXAMPLE.com:00080", "00080", "example.com:00080"),
+            ("example.com:65535", "65535", "example.com:65535"),
+            ("[::1]:00080", "00080", "[::1]:00080"),
         ] {
             headers.insert(HOST, raw.parse().expect("header"));
             assert_eq!(
@@ -544,7 +544,7 @@ mod tests {
             );
             assert_eq!(
                 base_url(&headers, &allowed, "fallback.invalid"),
-                expected_url
+                format!("{}://{expected_authority}", http::uri::Scheme::HTTP)
             );
             assert_eq!(
                 validate_host_header(&headers, &HashSet::new()),
@@ -581,7 +581,7 @@ mod tests {
             );
             assert_eq!(
                 base_url(&headers, &allowed, "fallback.invalid"),
-                "http://fallback.invalid"
+                format!("{}://fallback.invalid", http::uri::Scheme::HTTP)
             );
         }
         headers.insert(
@@ -600,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             base_url(&headers, &allowed, "fallback.invalid"),
-            "http://fallback.invalid"
+            format!("{}://fallback.invalid", http::uri::Scheme::HTTP)
         );
     }
 
