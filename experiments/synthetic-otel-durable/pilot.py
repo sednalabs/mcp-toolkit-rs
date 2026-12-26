@@ -56,6 +56,9 @@ def image_uid(image):
 def ca(folder, stem):
     command("openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048",
             "-days", "1", "-subj", f"/CN=Fictional {stem} CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
             "-keyout", str(folder / f"{stem}.key"),
             "-out", str(folder / f"{stem}.crt"))
     (folder / f"{stem}.key").chmod(0o600)
@@ -67,6 +70,8 @@ def certificate(folder, stem, issuer, purpose, ips=()):
     ext = folder / f"{stem}.ext"
     ext.write_text("basicConstraints=critical,CA:FALSE\n"
                    "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                   "subjectKeyIdentifier=hash\n"
+                   "authorityKeyIdentifier=keyid:always\n"
                    f"extendedKeyUsage={purpose}\n" +
                    ("subjectAltName=" + ",".join(f"IP:{ip}" for ip in ips) + "\n" if ips else ""))
     command("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
