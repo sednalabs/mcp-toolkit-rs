@@ -1138,7 +1138,10 @@ const FNV_PRIME: u64 = 0x100000001b3;
 mod recursive_parity_model {
     use super::*;
 
-    pub(super) fn validate(schema: &Value, policy: &SchemaDialectPolicy) -> Result<(), SchemaDialectError> {
+    pub(super) fn validate(
+        schema: &Value,
+        policy: &SchemaDialectPolicy,
+    ) -> Result<(), SchemaDialectError> {
         preflight_schema_input(schema, policy)?;
         if !schema.is_object() {
             return Err(SchemaDialectError::RootMustBeObject);
@@ -1159,12 +1162,13 @@ mod recursive_parity_model {
         policy: &SchemaDialectPolicy,
         budget: &mut SchemaInputBudget,
     ) -> Result<(), SchemaDialectError> {
-        budget.nodes = budget
-            .nodes
-            .checked_add(1)
-            .ok_or(SchemaDialectError::NodeBudgetExceeded {
-                max_nodes: policy.max_nodes,
-            })?;
+        budget.nodes =
+            budget
+                .nodes
+                .checked_add(1)
+                .ok_or(SchemaDialectError::NodeBudgetExceeded {
+                    max_nodes: policy.max_nodes,
+                })?;
         if budget.nodes > policy.max_nodes {
             return Err(SchemaDialectError::NodeBudgetExceeded {
                 max_nodes: policy.max_nodes,
@@ -1211,11 +1215,12 @@ mod recursive_parity_model {
         let Some(reference) = object.get("$ref") else {
             return Ok(schema);
         };
-        let reference = reference
-            .as_str()
-            .ok_or_else(|| SchemaDialectError::UnsupportedReference {
-                reference: reference_value_preview(reference),
-            })?;
+        let reference =
+            reference
+                .as_str()
+                .ok_or_else(|| SchemaDialectError::UnsupportedReference {
+                    reference: reference_value_preview(reference),
+                })?;
         resolve_reference(reference, document, policy, state, |resolved, state| {
             resolve_root(resolved, document, policy, state)
         })
@@ -1253,7 +1258,13 @@ mod recursive_parity_model {
                             traverse_schema_array(value, document, policy, state, schema_keyword)?;
                         }
                         "items" => {
-                            traverse_schema_or_array(value, document, policy, state, schema_keyword)?;
+                            traverse_schema_or_array(
+                                value,
+                                document,
+                                policy,
+                                state,
+                                schema_keyword,
+                            )?;
                         }
                         "additionalItems" => {
                             traverse_schema_at(value, document, policy, state, schema_keyword)?;
@@ -1295,7 +1306,6 @@ mod recursive_parity_model {
         }
         Ok(())
     }
-
 
     fn traverse_schema_map(
         schemas: &Value,
@@ -1403,11 +1413,12 @@ mod recursive_parity_model {
         policy: &SchemaDialectPolicy,
         state: &mut SchemaTraversalState,
     ) -> Result<(), SchemaDialectError> {
-        let reference = reference
-            .as_str()
-            .ok_or_else(|| SchemaDialectError::UnsupportedReference {
-                reference: reference_value_preview(reference),
-            })?;
+        let reference =
+            reference
+                .as_str()
+                .ok_or_else(|| SchemaDialectError::UnsupportedReference {
+                    reference: reference_value_preview(reference),
+                })?;
         resolve_reference(reference, document, policy, state, |resolved, state| {
             traverse_reference_graph_schema(resolved, document, policy, state)
         })
@@ -1462,7 +1473,13 @@ mod recursive_parity_model {
                     )?;
                 }
                 "additionalItems" => {
-                    traverse_reference_graph_schema_at(value, document, policy, state, schema_keyword)?;
+                    traverse_reference_graph_schema_at(
+                        value,
+                        document,
+                        policy,
+                        state,
+                        schema_keyword,
+                    )?;
                 }
                 "additionalProperties"
                 | "contains"
@@ -1474,7 +1491,13 @@ mod recursive_parity_model {
                 | "unevaluatedProperties"
                 | "unevaluatedItems"
                 | "contentSchema" => {
-                    traverse_reference_graph_schema_at(value, document, policy, state, schema_keyword)?;
+                    traverse_reference_graph_schema_at(
+                        value,
+                        document,
+                        policy,
+                        state,
+                        schema_keyword,
+                    )?;
                 }
                 "dependencies" => {
                     traverse_reference_graph_dependencies(value, document, policy, state)?;
@@ -1564,7 +1587,6 @@ mod recursive_parity_model {
         Ok(())
     }
 
-
     fn resolve_reference<'a, T, F>(
         reference: &str,
         document: &'a Value,
@@ -1601,7 +1623,6 @@ mod recursive_parity_model {
         state.active_references.pop();
         result
     }
-
 }
 
 #[cfg(test)]
@@ -1632,8 +1653,13 @@ mod tests {
     #[test]
     fn iterative_and_frozen_recursive_walkers_match_on_shallow_differential_panel() {
         let variants = [
-            json!(true), json!(false), json!(null), json!("invalid"), json!(7),
-            json!({}), json!({"type":"object"}),
+            json!(true),
+            json!(false),
+            json!(null),
+            json!("invalid"),
+            json!(7),
+            json!({}),
+            json!({"type":"object"}),
             json!({"$ref":"#/$defs/leaf"}),
             json!({"$ref":"#/$defs/loop"}),
             json!({"$ref":"#/$defs/missing"}),
@@ -1647,11 +1673,30 @@ mod tests {
             json!({"a":["x","y"]}),
         ];
         let keywords = [
-            "$defs", "properties", "patternProperties", "dependentSchemas",
-            "allOf", "anyOf", "oneOf", "prefixItems", "items", "additionalItems",
-            "additionalProperties", "contains", "propertyNames", "not", "if",
-            "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema",
-            "dependencies", "const", "default", "examples",
+            "$defs",
+            "properties",
+            "patternProperties",
+            "dependentSchemas",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "prefixItems",
+            "items",
+            "additionalItems",
+            "additionalProperties",
+            "contains",
+            "propertyNames",
+            "not",
+            "if",
+            "then",
+            "else",
+            "unevaluatedProperties",
+            "unevaluatedItems",
+            "contentSchema",
+            "dependencies",
+            "const",
+            "default",
+            "examples",
         ];
         let mut cases = Vec::new();
         for keyword in keywords {
