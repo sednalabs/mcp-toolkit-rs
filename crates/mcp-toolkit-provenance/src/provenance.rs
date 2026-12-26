@@ -188,6 +188,19 @@ impl CapturedRuntimeProvenance {
         &mut self.runtime
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn loaded_image_modified_for_test(&self) -> Option<SystemTime> {
+        self.loaded_image.as_ref().map(|evidence| evidence.modified)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_loaded_image_modified_for_test(&mut self, modified: SystemTime) {
+        let evidence = self.loaded_image.as_mut().expect("test loaded-image evidence");
+        evidence.modified = modified;
+        evidence.modified_unix_ms = system_time_to_unix_ms(modified);
+        self.runtime.binary.modified_unix_ms = evidence.modified_unix_ms;
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_loaded_image_for_test(&mut self) {
         self.loaded_image = None;

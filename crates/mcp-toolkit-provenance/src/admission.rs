@@ -12,7 +12,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::provenance::{
-    is_unknown, system_time_to_unix_ms, CapturedRuntimeProvenance, RuntimeProvenance,
+    evaluate_stamp_freshness, is_unknown, system_time_to_unix_ms, CapturedRuntimeProvenance,
+    RuntimeProvenance, StampFreshness, StampTimestamp,
 };
 
 pub const CODE_DISABLED: &str = "admission.disabled";
@@ -438,27 +439,43 @@ pub fn evaluate_startup_admission(
         ));
     }
 
-    let gate_modified_ms = gate_meta.modified().ok().and_then(system_time_to_unix_ms);
-    let Some(binary_modified_ms) = captured.loaded_image_modified_unix_ms() else {
+    // Preserve the existing reportable-time requirements and reason codes,
+    // but do not compare their truncated millisecond display values.
+    if captured.loaded_image_modified_unix_ms().is_none() {
         return Ok(warning_or_reject(
             policy,
             CODE_TIMESTAMP_INVALID,
             "loaded-image metadata evidence is unavailable".to_string(),
         ));
-    };
-    let Some(gate_modified_ms) = gate_modified_ms else {
-        return Ok(warning_or_reject(
-            policy,
-            CODE_TIMESTAMP_INVALID,
-            "gate artifact modification time is unavailable".to_string(),
-        ));
-    };
-    if gate_modified_ms < binary_modified_ms {
-        return Ok(warning_or_reject(
-            policy,
-            CODE_EXPIRED,
-            "required gate artifact is older than the running binary".to_string(),
-        ));
+    }
+    let stamp = gate_meta
+        .modified()
+        .ok()
+        .filter(|modified| system_time_to_unix_ms(*modified).is_some())
+        .map_or(StampTimestamp::Unknown, StampTimestamp::Known);
+    match evaluate_stamp_freshness(captured, stamp) {
+        StampFreshness::Fresh => {}
+        StampFreshness::Stale => {
+            return Ok(warning_or_reject(
+                policy,
+                CODE_EXPIRED,
+                "required gate artifact is older than the running binary".to_string(),
+            ));
+        }
+        StampFreshness::UnknownStamp => {
+            return Ok(warning_or_reject(
+                policy,
+                CODE_TIMESTAMP_INVALID,
+                "gate artifact modification time is unavailable".to_string(),
+            ));
+        }
+        StampFreshness::UnavailableLoadedImage => {
+            return Ok(warning_or_reject(
+                policy,
+                CODE_TIMESTAMP_INVALID,
+                "loaded-image metadata evidence is unavailable".to_string(),
+            ));
+        }
     }
 
     Ok(AdmissionEvaluation {
@@ -730,19 +747,14 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let loaded_image_ms = runtime
-                .runtime()
-                .binary
-                .modified_unix_ms
+            let loaded_image_modified = runtime
+                .loaded_image_modified_for_test()
                 .expect("Linux loaded-image metadata");
             fs::OpenOptions::new()
                 .write(true)
                 .open(&gate_path)
                 .expect("open gate for timestamp setup")
-                .set_times(
-                    fs::FileTimes::new()
-                        .set_modified(UNIX_EPOCH + Duration::from_millis(loaded_image_ms)),
-                )
+                .set_times(fs::FileTimes::new().set_modified(loaded_image_modified))
                 .expect("set gate equal to loaded-image time");
         }
 
@@ -759,6 +771,67 @@ mod tests {
             );
         }
         let _ = fs::remove_file(gate_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gate_freshness_distinguishes_times_in_the_same_report_millisecond() {
+        let fixture_dir = tempfile::tempdir().expect("create isolated fixture directory");
+        let mut runtime = runtime_for();
+        let report_millisecond = UNIX_EPOCH + Duration::from_millis(10);
+        let loaded = report_millisecond + Duration::from_micros(800);
+        runtime.set_loaded_image_modified_for_test(loaded);
+        let gate_path = temp_path(&fixture_dir, "submillisecond-gate");
+        let expires_at = (OffsetDateTime::now_utc() + TimeDuration::hours(1))
+            .format(&Rfc3339)
+            .expect("format expiry");
+        let artifact = GateArtifactV1::passing(
+            runtime.runtime(),
+            TestGateLevel::Fast,
+            format!("sha256:{}", "a".repeat(64)),
+            expires_at,
+        );
+        write_gate_artifact(&gate_path, &artifact).expect("write gate");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&gate_path)
+            .expect("open gate for timestamp setup");
+        for (micros, outcome, reason) in [
+            (700, AdmissionOutcome::Rejected, Some(CODE_EXPIRED)),
+            (800, AdmissionOutcome::Passed, None),
+            (900, AdmissionOutcome::Passed, None),
+        ] {
+            let modified = report_millisecond + Duration::from_micros(micros);
+            file.set_times(fs::FileTimes::new().set_modified(modified))
+                .expect("set gate timestamp");
+            let measured = file
+                .metadata()
+                .expect("gate metadata")
+                .modified()
+                .expect("gate modified time");
+            assert_eq!(measured, modified, "fixture needs sub-ms precision");
+            assert_eq!(system_time_to_unix_ms(measured), Some(10));
+            assert_eq!(runtime.runtime().binary.modified_unix_ms, Some(10));
+            let evaluation =
+                evaluate_startup_admission(&strict_policy(gate_path.clone()), &runtime)
+                    .expect("valid policy");
+            assert_eq!(evaluation.outcome, outcome);
+            assert_eq!(evaluation.reason_code.as_deref(), reason);
+        }
+
+        // A measurement that cannot be represented in the existing report
+        // contract remains an invalid timestamp, rather than merely stale.
+        let pre_epoch = UNIX_EPOCH - Duration::from_micros(1);
+        file.set_times(fs::FileTimes::new().set_modified(pre_epoch))
+            .expect("set unreportable gate timestamp");
+        assert_eq!(
+            file.metadata().expect("gate metadata").modified().expect("mtime"),
+            pre_epoch
+        );
+        let evaluation =
+            evaluate_startup_admission(&strict_policy(gate_path), &runtime).expect("valid policy");
+        assert_eq!(evaluation.outcome, AdmissionOutcome::Rejected);
+        assert_eq!(evaluation.reason_code.as_deref(), Some(CODE_TIMESTAMP_INVALID));
     }
 
     #[cfg(target_os = "linux")]
