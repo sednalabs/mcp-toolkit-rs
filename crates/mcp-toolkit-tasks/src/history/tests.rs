@@ -219,3 +219,114 @@ async fn terminal_reread_preserves_first_monotonic_age_instant() {
         .expect("retained terminal summary");
     assert_eq!(item.terminal_at, Some(first_terminal_at));
 }
+
+fn summary(id: &str, revision: u64, state: OperationState) -> OperationSummary {
+    OperationSummary {
+        operation_id: id.to_owned(),
+        kind: OperationKind::Task,
+        state,
+        created_at: "2026-12-26T00:00:00Z".to_owned(),
+        started_at: None,
+        last_updated_at: "2026-12-26T00:00:01Z".to_owned(),
+        finished_at: state.terminal().then(|| "2026-12-26T00:00:01Z".to_owned()),
+        revision,
+    }
+}
+
+fn publish(
+    history: &OperationHistory,
+    principal: &TaskPrincipal,
+    summary: OperationSummary,
+) -> Result<OperationSummary, HistoryError> {
+    // Model publication of already-authorized snapshots in a deterministic
+    // order, without timer assumptions or manufacturing a public write API.
+    history.insert(PrincipalBoundWrite {
+        partition: principal.as_str().to_owned(),
+        summary,
+    })
+}
+
+#[test]
+fn late_and_duplicate_revisions_preserve_terminal_summary_age_and_order() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 2,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let working = summary("first", 1, OperationState::Working);
+    let terminal = summary("first", 2, OperationState::Completed);
+    let other = summary("second", 1, OperationState::Working);
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+    publish(&history, &principal, other.clone()).expect("other");
+    let age = {
+        let partitions = history.partitions.lock().expect("history lock");
+        partitions[principal.as_str()][0].terminal_at
+    };
+    assert!(age.is_some());
+
+    assert_eq!(
+        publish(&history, &principal, working).expect("stale observation"),
+        terminal
+    );
+    assert_eq!(
+        publish(&history, &principal, terminal.clone()).expect("duplicate"),
+        terminal
+    );
+    assert_eq!(
+        history.list(&principal, 2).expect("list"),
+        vec![other, terminal.clone()]
+    );
+    let partitions = history.partitions.lock().expect("history lock");
+    assert_eq!(partitions[principal.as_str()][0].terminal_at, age);
+}
+
+#[test]
+fn conflicting_equal_revision_and_terminal_regression_fail_closed() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let terminal = summary("first", 2, OperationState::Completed);
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+
+    for conflict in [
+        summary("first", 2, OperationState::Failed),
+        summary("first", 3, OperationState::Working),
+        summary("first", 3, OperationState::Cancelled),
+    ] {
+        assert!(matches!(
+            publish(&history, &principal, conflict),
+            Err(HistoryError::InvalidSummary)
+        ));
+        assert_eq!(
+            history.get(&principal, "first").expect("retained"),
+            Some(terminal.clone())
+        );
+    }
+}
+
+#[test]
+fn higher_revision_keeps_first_terminal_age_and_can_replace_active_state() {
+    let history = OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    });
+    let principal = TaskPrincipal::new("owner").expect("principal");
+    let working = summary("first", 1, OperationState::Working);
+    let terminal = summary("first", 2, OperationState::Completed);
+    publish(&history, &principal, working).expect("working");
+    publish(&history, &principal, terminal.clone()).expect("terminal");
+    let original_age = {
+        let partitions = history.partitions.lock().expect("history lock");
+        partitions[principal.as_str()][0].terminal_at
+    };
+    let mut updated = terminal;
+    updated.revision = 3;
+    assert_eq!(
+        publish(&history, &principal, updated.clone()).expect("newer revision"),
+        updated
+    );
+    let partitions = history.partitions.lock().expect("history lock");
+    assert_eq!(partitions[principal.as_str()][0].terminal_at, original_age);
+}

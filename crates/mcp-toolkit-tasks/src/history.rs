@@ -113,6 +113,7 @@ struct Stored {
 pub struct OperationHistory {
     limits: HistoryLimits,
     partitions: Mutex<HashMap<String, Vec<Stored>>>,
+    record_gate: Mutex<()>,
 }
 
 impl OperationHistory {
@@ -121,17 +122,26 @@ impl OperationHistory {
         Self {
             limits,
             partitions: Mutex::new(HashMap::new()),
+            record_gate: Mutex::new(()),
         }
     }
 
     /// Authorizes, summarizes, and stores the current task in one operation.
     /// The principal partition is derived only after TaskAuthority succeeds.
+    /// Concurrent records are serialized from read through publication. An
+    /// already-retained newer revision wins; equal revisions are idempotent.
     pub fn record(
         &self,
         authority: &TaskAuthority,
         principal: &TaskPrincipal,
         task_id: &str,
     ) -> Result<OperationSummary, HistoryError> {
+        // Do not let a delayed read publish after a newer record has been
+        // stored or evicted. Keep the partitions lock free during readback.
+        let _record = self
+            .record_gate
+            .lock()
+            .map_err(|_| HistoryError::StateUnavailable)?;
         let snapshot = authority.get_task_for_principal(principal, task_id)?;
         let task = snapshot.task;
         let state = match task.status() {
@@ -163,10 +173,9 @@ impl OperationHistory {
         }
         let proof = PrincipalBoundWrite {
             partition: principal.as_str().to_owned(),
-            summary: summary.clone(),
+            summary,
         };
-        self.insert(proof)?;
-        Ok(summary)
+        self.insert(proof)
     }
 
     /// Returns one summary only from the authenticated principal's partition.
@@ -216,7 +225,7 @@ impl OperationHistory {
             .unwrap_or_default())
     }
 
-    fn insert(&self, proof: PrincipalBoundWrite) -> Result<(), HistoryError> {
+    fn insert(&self, proof: PrincipalBoundWrite) -> Result<OperationSummary, HistoryError> {
         let mut partitions = self
             .partitions
             .lock()
@@ -233,6 +242,22 @@ impl OperationHistory {
             let Some(items) = partitions.get_mut(&proof.partition) else {
                 return Err(HistoryError::StateUnavailable);
             };
+            let retained = &items[index].summary;
+            if proof.summary.revision < retained.revision {
+                return Ok(retained.clone());
+            }
+            if proof.summary.revision == retained.revision {
+                return if proof.summary == *retained {
+                    Ok(retained.clone())
+                } else {
+                    Err(HistoryError::InvalidSummary)
+                };
+            }
+            // A terminal task cannot transition back or to a different
+            // terminal state. Fail closed rather than reset its retention.
+            if retained.state.terminal() && proof.summary.state != retained.state {
+                return Err(HistoryError::InvalidSummary);
+            }
             let mut item = items.remove(index);
             item.terminal_at = if proof.summary.state.terminal() {
                 item.terminal_at.or(Some(now))
@@ -240,8 +265,9 @@ impl OperationHistory {
                 None
             };
             item.summary = proof.summary;
+            let summary = item.summary.clone();
             items.push(item);
-            return Ok(());
+            return Ok(summary);
         }
 
         let total = partitions.values().map(Vec::len).sum::<usize>();
@@ -267,11 +293,12 @@ impl OperationHistory {
                 return Err(HistoryError::CapacityFull);
             }
         }
+        let summary = proof.summary.clone();
         partitions.entry(proof.partition).or_default().push(Stored {
             terminal_at: proof.summary.state.terminal().then_some(now),
             summary: proof.summary,
         });
-        Ok(())
+        Ok(summary)
     }
 }
 
