@@ -74,3 +74,9 @@ The workflow is targeted to its own files and is manually dispatchable.
 It does not alter SDK source, the toolkit Cargo manifests/lock, or required
 merge policy. Refresh the explicit source pin after SDK adoption review
 and rerun; never report an older qualification as a new candidate result.
+
+The CI report gate runs from a dedicated POSIX result directory containing
+`requirements.yaml`; it reads the sibling fixed `sdk-client-raw-reports/`
+location, selects exact scenario/timestamp report directories and retains only
+validated `checks.json` bytes through no-follow, exclusive file access. Raw
+client stdout/stderr stays outside the uploaded result directory.

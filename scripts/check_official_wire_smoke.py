@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Require non-vacuous official scenario reports for the two-revision smoke."""
 
-import json
-import sys
 from pathlib import Path
+
+from official_conformance_paths import index_reports, parse_checks, read_checked
 
 
 REVISIONS = ("2025-11-25", "2026-07-28")
@@ -20,14 +20,17 @@ MANDATORY = {
 
 def validate(root: Path) -> None:
     for revision in REVISIONS:
+        index, unexpected = index_reports(root / revision, set(MANDATORY), server=True)
+        if unexpected:
+            raise ValueError(f"{revision}: unexpected report entries")
         for scenario, required in MANDATORY.items():
-            paths = list((root / revision).glob(f"server-{scenario}-*/checks.json"))
+            paths = index[scenario]
             if len(paths) != 1:
                 raise ValueError(
                     f"{revision}/{scenario}: expected one report, got {len(paths)}"
                 )
-            checks = json.loads(paths[0].read_text(encoding="utf-8"))
-            if not isinstance(checks, list) or not checks:
+            checks = parse_checks(read_checked(paths[0]))
+            if not checks or any(c["status"] not in {"SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO"} for c in checks):
                 raise ValueError(f"{revision}/{scenario}: no checks")
             success = {check["id"] for check in checks if check["status"] == "SUCCESS"}
             rejected = [
@@ -46,6 +49,5 @@ def validate(root: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: check_official_wire_smoke.py RESULT_ROOT")
-    validate(Path(sys.argv[1]))
+    # Trusted disposable result root is the workflow working directory.
+    validate(Path.cwd())

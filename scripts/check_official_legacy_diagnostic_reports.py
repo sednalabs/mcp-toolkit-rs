@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""Summarize the pinned legacy referee reports; require non-vacuous scored scenarios."""
+"""Summarize pinned referee reports; require non-vacuous scored scenarios."""
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 
 import yaml
 
+from official_conformance_paths import (
+    index_reports,
+    parse_checks,
+    pinned_sha256,
+    read_checked,
+)
 
 REVISION = "2025-11-25"
-REQUIREMENTS_BLOB = "cc29607b78868a33563900f3fafd24af6c301a7a"
+STATUSES = ("SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO")
 
 
 def load_requirements(path: Path) -> tuple[list[str], dict[str, str]]:
-    content = path.read_bytes()
-    # Git's content identity is SHA-1; this is not a security primitive.
-    blob = hashlib.sha1(
-        f"blob {len(content)}\0".encode("ascii") + content, usedforsecurity=False
-    ).hexdigest()
-    if blob != REQUIREMENTS_BLOB:
-        raise ValueError("Unexpected official requirements blob")
+    content = read_checked(path)
+    if hashlib.sha256(content).hexdigest() != pinned_sha256(f"requirements-{REVISION}.yaml"):
+        raise ValueError("Unexpected official requirements SHA256")
     data = yaml.safe_load(content)
     scored = data["server"]
     unscored = {
@@ -28,7 +29,7 @@ def load_requirements(path: Path) -> tuple[list[str], dict[str, str]]:
         for item in data["not_scored"]
         if item["leg"] == "server"
     }
-    if len(scored) != 30 or len(unscored) != 3 or set(scored) & unscored.keys():
+    if len(scored) != 30 or len(set(scored)) != 30 or len(unscored) != 3 or set(scored) & unscored.keys():
         raise ValueError("Unexpected pinned scenario matrix")
     return scored, unscored
 
@@ -36,19 +37,21 @@ def load_requirements(path: Path) -> tuple[list[str], dict[str, str]]:
 def summarize(requirements: Path, reports: Path) -> bool:
     scored, unscored = load_requirements(requirements)
     rows = []
-    valid = True
+    index, unexpected = index_reports(reports, set(scored) | unscored.keys(), server=True)
+    valid = not unexpected
     for scenario in scored + list(unscored):
         kind = "required" if scenario in scored else unscored[scenario]
-        paths = list(reports.glob(f"server-{scenario}-*/checks.json"))
+        paths = index[scenario]
         if len(paths) != 1:
             rows.append({"scenario": scenario, "kind": kind, "reports": len(paths)})
             valid = False
             continue
-        checks = json.loads(paths[0].read_text(encoding="utf-8"))
+        checks = parse_checks(read_checked(paths[0]))
         counts = {
             status: sum(c["status"] == status for c in checks)
-            for status in ("SUCCESS", "FAILURE", "WARNING", "SKIPPED", "INFO")
+            for status in STATUSES
         }
+        unknown_status = sum(c["status"] not in counts for c in checks)
         scenario_exercised = any(
             c["status"] == "SUCCESS" and not c["id"].startswith("wire-schema-")
             for c in checks
@@ -59,18 +62,20 @@ def summarize(requirements: Path, reports: Path) -> bool:
                 "kind": kind,
                 "counts": counts,
                 "scenario_exercised": scenario_exercised,
+                "unknown_status_count": unknown_status,
             }
         )
         # The referee excludes unscored extensions/pending from the score.
-        # They must still appear, but their failures never become conformance
-        # failures or successes. Required cases must actually exercise a check.
-        if not checks or (kind == "required" and (counts["FAILURE"] or not scenario_exercised)):
+        # Required reports must contain a real non-schema successful check.
+        if unknown_status or not checks or (kind == "required" and (counts["FAILURE"] or not scenario_exercised)):
             valid = False
-    print(json.dumps({"revision": REVISION, "scenarios": rows, "required_ok": valid}, indent=2))
+    print(json.dumps({
+        "revision": REVISION, "scenarios": rows,
+        "unexpected_reports": unexpected, "required_ok": valid
+    }, indent=2))
     return valid
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: check_official_legacy_diagnostic_reports.py REQUIREMENTS REPORT_DIR")
-    raise SystemExit(0 if summarize(Path(sys.argv[1]), Path(sys.argv[2])) else 1)
+    # The workflow sets the trusted, disposable result directory as cwd.
+    raise SystemExit(0 if summarize(Path("requirements.yaml"), Path("reports")) else 1)

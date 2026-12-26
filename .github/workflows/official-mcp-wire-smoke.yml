@@ -34,7 +34,9 @@ jobs:
           toolchain: 1.100.0
 
       - name: Test report gate
-        run: python3 -m unittest discover -s scripts -p test_official_wire_smoke.py
+        run: |
+          python3 -m unittest discover -s scripts -p test_official_wire_smoke.py
+          python3 -m unittest discover -s scripts -p test_official_conformance_paths.py
 
       - name: Build synthetic HTTP fixture
         run: cargo build --locked -p mcp-toolkit-server --features http --example conformance_smoke_server
@@ -111,7 +113,10 @@ jobs:
           done
           # The CLI can exit 0 for inapplicable/skipped scenarios. Require the
           # exact selected reports and successful scenario-specific checks too.
-          python3 scripts/check_official_wire_smoke.py "$result_root"
+          (
+            cd "$result_root"
+            python3 "$GITHUB_WORKSPACE/scripts/check_official_wire_smoke.py"
+          )
           test "$failed" = 0
 
       - name: Upload synthetic scenario evidence

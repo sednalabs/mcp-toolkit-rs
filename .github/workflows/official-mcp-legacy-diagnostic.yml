@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/official-mcp-legacy-diagnostic.yml'
       - 'scripts/prepare_official_diagnostic_fixture.py'
+      - 'scripts/official_conformance_paths.py'
+      - 'scripts/official-conformance-source.sha256'
+      - 'scripts/official-conformance-sdk-source.txt'
       - 'scripts/check_official_legacy_diagnostic_reports.py'
       - 'docs/official-mcp-legacy-diagnostic.md'
   workflow_dispatch:
@@ -55,9 +58,11 @@ jobs:
           git -C .official-diagnostic-sdk rev-parse HEAD > "$result/sdk-source.txt"
           git archive HEAD | tar -x -C "$fixture"
           cp "$fixture/Cargo.lock" "$result/original-Cargo.lock"
-          python3 scripts/prepare_official_diagnostic_fixture.py generate \
-            "$fixture" .official-diagnostic-sdk/conformance/src/bin/server.rs \
-            > "$result/generated-source.txt"
+          cp .official-diagnostic-sdk/conformance/src/bin/server.rs "$fixture/upstream-diagnostic-server.rs"
+          (
+            cd "$fixture"
+            python3 "$GITHUB_WORKSPACE/scripts/prepare_official_diagnostic_fixture.py" generate
+          ) > "$result/generated-source.txt"
           export CARGO_TARGET_DIR="$fixture/target"
           (
             cd "$fixture"
@@ -66,9 +71,10 @@ jobs:
               --example official_diagnostic_server
           )
           cp "$fixture/Cargo.lock" "$result/resolved-Cargo.lock"
-          python3 scripts/prepare_official_diagnostic_fixture.py verify-lock \
-            "$result/original-Cargo.lock" "$result/resolved-Cargo.lock" \
-            > "$result/lock-verification.json"
+          (
+            cd "$result"
+            python3 "$GITHUB_WORKSPACE/scripts/prepare_official_diagnostic_fixture.py" verify-lock
+          ) > "$result/lock-verification.json"
           git diff --exit-code -- Cargo.toml Cargo.lock crates
 
       - name: Checkout pinned official referee
@@ -123,9 +129,10 @@ jobs:
             --output-dir "$result/reports" || referee_exit=$?
           echo "$referee_exit" > "$result/referee-exit.txt"
           report_exit=0
-          python3 scripts/check_official_legacy_diagnostic_reports.py \
-            "$result/requirements.yaml" "$result/reports" \
-            > "$result/summary.json" || report_exit=$?
+          (
+            cd "$result"
+            python3 "$GITHUB_WORKSPACE/scripts/check_official_legacy_diagnostic_reports.py"
+          ) > "$result/summary.json" || report_exit=$?
           cat "$result/summary.json"
           test "$referee_exit" = 0 && test "$report_exit" = 0
 

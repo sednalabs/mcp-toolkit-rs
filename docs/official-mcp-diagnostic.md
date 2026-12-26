@@ -17,7 +17,8 @@ statement that every consumer or deployment conforms.
   referee, Git blob `b0c4f8560429e8f4b6c89833cc0b35405bc004ff`.
 
 The SDK fixture stays in its original public checkout, with its upstream
-license. The generator verifies the exact source bytes and changes only the
+license. The generator verifies raw SHA-256 from the reviewed source manifest
+and changes only the
 transport/import and startup-composition regions in a temporary copy:
 `LocalMcpHttpServerBuilder` replaces the direct `StreamableHttpService`
 router. All diagnostic handlers, protocol fixtures, and tests remain
@@ -73,14 +74,19 @@ Use the exact source checkouts above and the pinned toolkit Rust version.
 In a disposable archive of the toolkit, generate the fixture:
 
 ```sh
-python3 scripts/prepare_official_diagnostic_fixture.py generate \
-  /path/to/disposable-toolkit /path/to/rust-sdk/conformance/src/bin/server.rs
+cp /path/to/rust-sdk/conformance/src/bin/server.rs /path/to/disposable-toolkit/upstream-diagnostic-server.rs
+(
+  cd /path/to/disposable-toolkit
+  python3 /path/to/toolkit/scripts/prepare_official_diagnostic_fixture.py generate
+)
 ```
 
 Build the generated example with
 `cargo build -p mcp-toolkit-server --features http,rmcp/request-state,rmcp/elicitation,rmcp/client --example official_diagnostic_server`
 from the disposable toolkit. Verify the original and resolved lockfiles
-with the generator's `verify-lock` mode. Start the generated example;
+with the generator's `verify-lock` mode in a dedicated result directory
+containing the fixed `original-Cargo.lock` and `resolved-Cargo.lock` files.
+Start the generated example;
 it binds to `127.0.0.1:38472`. Build the pinned referee using its own
 lockfile and run:
 
@@ -90,6 +96,8 @@ node /path/to/conformance/dist/index.js server \
   --requirements 2026-07-28 --output-dir /tmp/official-diagnostic
 ```
 
-The gate `scripts/check_official_diagnostic_reports.py` takes the pinned
-requirements YAML and report directory. All claims are conditional on the
+Run the gate `scripts/check_official_diagnostic_reports.py` from the trusted,
+disposable POSIX result directory containing `requirements.yaml` and
+`reports/`. Inputs are opened descriptor-relative without following symlinks;
+only exact pinned scenario names and referee timestamp suffixes are selected. All claims are conditional on the
 actual run results at the recorded source and dependency identities.

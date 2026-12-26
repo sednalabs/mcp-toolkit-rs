@@ -15,7 +15,7 @@ class OfficialWireSmokeGateTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         for revision in REVISIONS:
             for scenario, ids in MANDATORY.items():
-                path = self.root / revision / f"server-{scenario}-fixture" / "checks.json"
+                path = self.root / revision / f"server-{scenario}-2026-12-26T04-46-48-123Z" / "checks.json"
                 path.parent.mkdir(parents=True)
                 path.write_text(
                     json.dumps([{"id": name, "status": "SUCCESS"} for name in ids]),
@@ -23,7 +23,7 @@ class OfficialWireSmokeGateTests(unittest.TestCase):
                 )
 
     def report(self):
-        return self.root / REVISIONS[0] / "server-tools-list-fixture" / "checks.json"
+        return self.root / REVISIONS[0] / "server-tools-list-2026-12-26T04-46-48-123Z" / "checks.json"
 
     def test_complete_reports(self):
         validate(self.root)
