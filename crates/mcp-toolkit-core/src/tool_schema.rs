@@ -373,12 +373,13 @@ fn preflight_json_value(
                 continue;
             }
         };
-        budget.nodes = budget
-            .nodes
-            .checked_add(1)
-            .ok_or(SchemaDialectError::NodeBudgetExceeded {
-                max_nodes: policy.max_nodes,
-            })?;
+        budget.nodes =
+            budget
+                .nodes
+                .checked_add(1)
+                .ok_or(SchemaDialectError::NodeBudgetExceeded {
+                    max_nodes: policy.max_nodes,
+                })?;
         if budget.nodes > policy.max_nodes {
             return Err(SchemaDialectError::NodeBudgetExceeded {
                 max_nodes: policy.max_nodes,
@@ -516,11 +517,12 @@ fn resolve_root<'a>(
             let Some(reference) = object.get("$ref") else {
                 return Ok(current);
             };
-            let reference = reference
-                .as_str()
-                .ok_or_else(|| SchemaDialectError::UnsupportedReference {
-                    reference: reference_value_preview(reference),
-                })?;
+            let reference =
+                reference
+                    .as_str()
+                    .ok_or_else(|| SchemaDialectError::UnsupportedReference {
+                        reference: reference_value_preview(reference),
+                    })?;
             current = enter_reference(reference, document, policy, state)?;
         }
     })();
@@ -657,7 +659,11 @@ fn traverse_schema_iterative<'a>(
                     if schema.is_boolean() {
                         continue;
                     }
-                    return Err(invalid_schema_shape(context, "an object or boolean", schema));
+                    return Err(invalid_schema_shape(
+                        context,
+                        "an object or boolean",
+                        schema,
+                    ));
                 };
                 reject_unsupported_schema_keywords(object)?;
                 stack.push(SchemaTask::Keywords(object.iter(), mode));
@@ -668,11 +674,12 @@ fn traverse_schema_iterative<'a>(
                 }
             }
             SchemaTask::Reference(reference) => {
-                let reference = reference.as_str().ok_or_else(|| {
-                    SchemaDialectError::UnsupportedReference {
-                        reference: reference_value_preview(reference),
-                    }
-                })?;
+                let reference =
+                    reference
+                        .as_str()
+                        .ok_or_else(|| SchemaDialectError::UnsupportedReference {
+                            reference: reference_value_preview(reference),
+                        })?;
                 let resolved = enter_reference(reference, document, policy, state)?;
                 stack.push(SchemaTask::LeaveReference);
                 stack.push(SchemaTask::Schema(resolved, "<schema>", ReferenceGraph));
@@ -688,36 +695,56 @@ fn traverse_schema_iterative<'a>(
                 let keyword = keyword.as_str();
                 match keyword {
                     "$defs" | "properties" | "patternProperties" | "dependentSchemas" => {
-                        let object = value.as_object().ok_or_else(|| {
-                            invalid_schema_shape(keyword, "an object", value)
-                        })?;
+                        let object = value
+                            .as_object()
+                            .ok_or_else(|| invalid_schema_shape(keyword, "an object", value))?;
                         if mode == RawDocument {
                             count_node(policy, state)?;
                         }
-                        stack.push(SchemaTask::SchemaChildren(ValueChildren::Object(object.values()), keyword, mode));
+                        stack.push(SchemaTask::SchemaChildren(
+                            ValueChildren::Object(object.values()),
+                            keyword,
+                            mode,
+                        ));
                     }
                     "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
-                        let array = value.as_array().ok_or_else(|| {
-                            invalid_schema_shape(keyword, "an array", value)
-                        })?;
+                        let array = value
+                            .as_array()
+                            .ok_or_else(|| invalid_schema_shape(keyword, "an array", value))?;
                         if mode == RawDocument {
                             count_node(policy, state)?;
                         }
-                        stack.push(SchemaTask::SchemaChildren(ValueChildren::Array(array.iter()), keyword, mode));
+                        stack.push(SchemaTask::SchemaChildren(
+                            ValueChildren::Array(array.iter()),
+                            keyword,
+                            mode,
+                        ));
                     }
                     "items" => {
                         if let Some(array) = value.as_array() {
                             if mode == RawDocument {
                                 count_node(policy, state)?;
                             }
-                            stack.push(SchemaTask::SchemaChildren(ValueChildren::Array(array.iter()), keyword, mode));
+                            stack.push(SchemaTask::SchemaChildren(
+                                ValueChildren::Array(array.iter()),
+                                keyword,
+                                mode,
+                            ));
                         } else {
                             stack.push(SchemaTask::Schema(value, keyword, mode));
                         }
                     }
-                    "additionalItems" | "additionalProperties" | "contains"
-                    | "propertyNames" | "not" | "if" | "then" | "else"
-                    | "unevaluatedProperties" | "unevaluatedItems" | "contentSchema" => {
+                    "additionalItems"
+                    | "additionalProperties"
+                    | "contains"
+                    | "propertyNames"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems"
+                    | "contentSchema" => {
                         stack.push(SchemaTask::Schema(value, keyword, mode));
                     }
                     "dependencies" => {
@@ -758,8 +785,12 @@ fn traverse_schema_iterative<'a>(
             SchemaTask::Data(value) => {
                 count_node(policy, state)?;
                 match value {
-                    Value::Object(object) => stack.push(SchemaTask::DataChildren(ValueChildren::Object(object.values()))),
-                    Value::Array(values) => stack.push(SchemaTask::DataChildren(ValueChildren::Array(values.iter()))),
+                    Value::Object(object) => stack.push(SchemaTask::DataChildren(
+                        ValueChildren::Object(object.values()),
+                    )),
+                    Value::Array(values) => stack.push(SchemaTask::DataChildren(
+                        ValueChildren::Array(values.iter()),
+                    )),
                     _ => {}
                 }
             }
@@ -1132,7 +1163,9 @@ mod tests {
                 &json!({"$ref":"#/$defs/missing","oneOf":[]}),
                 &forbidden_root,
             ),
-            Err(SchemaDialectError::ForbiddenRootKeyword { keyword: "oneOf".into() })
+            Err(SchemaDialectError::ForbiddenRootKeyword {
+                keyword: "oneOf".into()
+            })
         );
         // Raw preflight budgets are charged before shape or local-reference
         // checks, even for a caller-constructed malformed schema.
@@ -1149,7 +1182,9 @@ mod tests {
                 &json!({"type":"object","$ref":"#/$defs/missing","properties":{"a":false}}),
                 &SchemaDialectPolicy::new(),
             ),
-            Err(SchemaDialectError::UnresolvedReference { reference: "#/$defs/missing".into() })
+            Err(SchemaDialectError::UnresolvedReference {
+                reference: "#/$defs/missing".into()
+            })
         );
         // Visit map siblings in their original deterministic iteration order.
         assert_eq!(
@@ -1158,7 +1193,9 @@ mod tests {
                 &SchemaDialectPolicy::new(),
             ),
             Err(SchemaDialectError::InvalidSchemaShape {
-                keyword: "properties".into(), expected: "an object or boolean", actual: "a string",
+                keyword: "properties".into(),
+                expected: "an object or boolean",
+                actual: "a string",
             })
         );
         // A referenced schema's graph walk reports its first shape error
@@ -1172,7 +1209,9 @@ mod tests {
                 &SchemaDialectPolicy::new(),
             ),
             Err(SchemaDialectError::InvalidSchemaShape {
-                keyword: "items".into(), expected: "an object or boolean", actual: "a string",
+                keyword: "items".into(),
+                expected: "an object or boolean",
+                actual: "a string",
             })
         );
     }
@@ -1198,7 +1237,9 @@ mod tests {
                 assert_eq!(validate_schema_dialect(&schema, &policy), Ok(()));
                 assert_eq!(
                     validate_schema_dialect(&schema, &policy.clone().with_max_nodes(DEPTH + 2)),
-                    Err(SchemaDialectError::NodeBudgetExceeded { max_nodes: DEPTH + 2 })
+                    Err(SchemaDialectError::NodeBudgetExceeded {
+                        max_nodes: DEPTH + 2
+                    })
                 );
                 dispose_deep_json(schema);
 
@@ -1218,7 +1259,10 @@ mod tests {
                 document.insert("$defs".into(), Value::Object(defs));
                 let document = Value::Object(document);
                 assert_eq!(
-                    validate_schema_dialect(&document, &SchemaDialectPolicy::new().with_max_nodes(DEPTH + 20)),
+                    validate_schema_dialect(
+                        &document,
+                        &SchemaDialectPolicy::new().with_max_nodes(DEPTH + 20)
+                    ),
                     Ok(())
                 );
                 dispose_deep_json(document);
@@ -1253,13 +1297,20 @@ mod tests {
                 let smaller = policy.clone().with_max_reference_depth(DEPTH - 1);
                 assert_eq!(
                     super::resolve_root(&document, &document, &smaller, &mut state),
-                    Err(SchemaDialectError::ReferenceDepthExceeded { max_reference_depth: DEPTH - 1 })
+                    Err(SchemaDialectError::ReferenceDepthExceeded {
+                        max_reference_depth: DEPTH - 1
+                    })
                 );
                 assert!(state.active_references.is_empty());
                 let mut cyclic = document;
                 cyclic["$defs"][format!("r{}", DEPTH - 1)] = json!({"$ref":"#/$defs/r0"});
                 assert!(matches!(
-                    super::resolve_root(&cyclic, &cyclic, &policy.with_max_reference_depth(DEPTH + 1), &mut state),
+                    super::resolve_root(
+                        &cyclic,
+                        &cyclic,
+                        &policy.with_max_reference_depth(DEPTH + 1),
+                        &mut state
+                    ),
                     Err(SchemaDialectError::RecursiveReference { .. })
                 ));
                 assert!(state.active_references.is_empty());
