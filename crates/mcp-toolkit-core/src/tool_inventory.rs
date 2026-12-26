@@ -971,7 +971,11 @@ impl OpenAiToolSearchResponse {
         groups: &'a [AtomicDiscoveryGroup],
     ) -> Result<Vec<ValidatedAtomicGroup<'a>>, InvalidAtomicDiscoveryGroup> {
         if groups.len() > COMPACT_SEARCH_MAX_RESULTS
-            || (!groups.is_empty() && self.companion_allowed_tools.iter().any(|name| name.trim() != name))
+            || (!groups.is_empty()
+                && self
+                    .companion_allowed_tools
+                    .iter()
+                    .any(|name| name.trim() != name))
         {
             return Err(InvalidAtomicDiscoveryGroup);
         }
@@ -980,7 +984,8 @@ impl OpenAiToolSearchResponse {
         let mut validated = Vec::with_capacity(groups.len());
         for group in groups {
             if group.tool_names.is_empty()
-                || group.tool_names.len() > COMPACT_SEARCH_MAX_RESULTS + COMPACT_OPENAI_MAX_COMPANION_TOOLS
+                || group.tool_names.len()
+                    > COMPACT_SEARCH_MAX_RESULTS + COMPACT_OPENAI_MAX_COMPANION_TOOLS
                 || group.extra_result_indices.is_empty()
                 || group.extra_result_indices.len() > COMPACT_OPENAI_MAX_EXTRA_RESULTS
             {
@@ -989,19 +994,32 @@ impl OpenAiToolSearchResponse {
             let mut inventory_names = HashSet::new();
             let mut companion_names = HashSet::new();
             for name in &group.tool_names {
-                if name.is_empty() || name.trim() != name
-                    || name.chars().take(COMPACT_SEARCH_MAX_TOOL_NAME_CHARS + 1).count()
+                if name.is_empty()
+                    || name.trim() != name
+                    || name
+                        .chars()
+                        .take(COMPACT_SEARCH_MAX_TOOL_NAME_CHARS + 1)
+                        .count()
                         > COMPACT_SEARCH_MAX_TOOL_NAME_CHARS
                     || !claimed_names.insert(name.as_str())
                 {
                     return Err(InvalidAtomicDiscoveryGroup);
                 }
                 let mut found = false;
-                if self.response.results.iter().any(|result| result.name == *name) {
+                if self
+                    .response
+                    .results
+                    .iter()
+                    .any(|result| result.name == *name)
+                {
                     inventory_names.insert(name.as_str());
                     found = true;
                 }
-                if self.companion_allowed_tools.iter().any(|candidate| candidate == name) {
+                if self
+                    .companion_allowed_tools
+                    .iter()
+                    .any(|candidate| candidate == name)
+                {
                     companion_names.insert(name.as_str());
                     found = true;
                 }
@@ -1020,12 +1038,20 @@ impl OpenAiToolSearchResponse {
                 // the group through an ungrouped index. Oversized records cannot
                 // survive compact admission at any index and need not be compared.
                 if compact_extra_result_fits(record)
-                    && self.extra_results.iter().enumerate().any(|(other, value)| other != index && value == record)
+                    && self
+                        .extra_results
+                        .iter()
+                        .enumerate()
+                        .any(|(other, value)| other != index && value == record)
                 {
                     return Err(InvalidAtomicDiscoveryGroup);
                 }
             }
-            validated.push(ValidatedAtomicGroup { group, inventory_names, companion_names });
+            validated.push(ValidatedAtomicGroup {
+                group,
+                inventory_names,
+                companion_names,
+            });
         }
         Ok(validated)
     }
@@ -1042,9 +1068,20 @@ impl OpenAiToolSearchResponse {
         let companion_source_count = self.companion_allowed_tools.len();
         let mut companion_metadata_truncated = false;
         let mut companion_allowed_tools = Vec::new();
-        let grouped_companion = |name: &&String| groups.iter().any(|group| group.companion_names.contains(name.as_str()));
-        for tool_name in self.companion_allowed_tools.iter().filter(grouped_companion)
-            .chain(self.companion_allowed_tools.iter().filter(|name| !grouped_companion(name)))
+        let grouped_companion = |name: &&String| {
+            groups
+                .iter()
+                .any(|group| group.companion_names.contains(name.as_str()))
+        };
+        for tool_name in self
+            .companion_allowed_tools
+            .iter()
+            .filter(grouped_companion)
+            .chain(
+                self.companion_allowed_tools
+                    .iter()
+                    .filter(|name| !grouped_companion(name)),
+            )
             .take(COMPACT_OPENAI_MAX_COMPANION_TOOLS)
         {
             let (tool_name, truncated) =
@@ -1062,9 +1099,22 @@ impl OpenAiToolSearchResponse {
         let extra_source_count = self.extra_results.len();
         let mut extra_metadata_truncated = false;
         let mut extra_results = Vec::new();
-        let grouped_record = |(index, _): &(usize, &Value)| groups.iter().any(|group| group.group.extra_result_indices.contains(index));
-        for (index, result) in self.extra_results.iter().enumerate().filter(grouped_record)
-            .chain(self.extra_results.iter().enumerate().filter(|item| !grouped_record(item)))
+        let grouped_record = |(index, _): &(usize, &Value)| {
+            groups
+                .iter()
+                .any(|group| group.group.extra_result_indices.contains(index))
+        };
+        for (index, result) in self
+            .extra_results
+            .iter()
+            .enumerate()
+            .filter(grouped_record)
+            .chain(
+                self.extra_results
+                    .iter()
+                    .enumerate()
+                    .filter(|item| !grouped_record(item)),
+            )
             .take(COMPACT_OPENAI_MAX_EXTRA_RESULTS)
         {
             if compact_extra_result_fits(result) {
@@ -1177,7 +1227,11 @@ impl RankedOpenAiToolSearchResponse {
             summary.returned_count = projection.response.results.len();
             if projection.inventory_truncated {
                 summary.truncated = true;
-                if projection.truncation_reasons.iter().any(|reason| reason == "atomic_group_omitted") {
+                if projection
+                    .truncation_reasons
+                    .iter()
+                    .any(|reason| reason == "atomic_group_omitted")
+                {
                     push_unique_reason(&mut summary.truncation_reasons, "atomic_group_omitted");
                 }
                 push_unique_reason(&mut summary.truncation_reasons, "compact_response_bytes");
@@ -1312,12 +1366,20 @@ impl CompactOpenAiSearchProjection {
 
     fn retain_complete_atomic_groups(&mut self, groups: &[ValidatedAtomicGroup<'_>]) {
         for group in groups {
-            let complete = group.inventory_names.iter().all(|name|
-                self.response.results.iter().any(|result| result.name == *name))
-                && group.companion_names.iter().all(|name|
-                    self.companion_allowed_tools.iter().any(|candidate| candidate.as_str() == *name))
-                && group.group.extra_result_indices.iter().all(|index|
-                    self.extra_results.iter().any(|(retained, _)| retained == index));
+            let complete = group.inventory_names.iter().all(|name| {
+                self.response
+                    .results
+                    .iter()
+                    .any(|result| result.name == *name)
+            }) && group.companion_names.iter().all(|name| {
+                self.companion_allowed_tools
+                    .iter()
+                    .any(|candidate| candidate.as_str() == *name)
+            }) && group.group.extra_result_indices.iter().all(|index| {
+                self.extra_results
+                    .iter()
+                    .any(|(retained, _)| retained == index)
+            });
             if !complete {
                 self.remove_atomic_group(group);
                 self.truncated = true;
@@ -1327,11 +1389,23 @@ impl CompactOpenAiSearchProjection {
     }
 
     fn remove_atomic_group(&mut self, group: &ValidatedAtomicGroup<'_>) -> bool {
-        let old = (self.response.results.len(), self.companion_allowed_tools.len(), self.extra_results.len());
-        self.response.results.retain(|result| !group.group.tool_names.contains(&result.name));
-        self.companion_allowed_tools.retain(|name| !group.group.tool_names.contains(name));
-        self.extra_results.retain(|(index, _)| !group.group.extra_result_indices.contains(index));
-        let now = (self.response.results.len(), self.companion_allowed_tools.len(), self.extra_results.len());
+        let old = (
+            self.response.results.len(),
+            self.companion_allowed_tools.len(),
+            self.extra_results.len(),
+        );
+        self.response
+            .results
+            .retain(|result| !group.group.tool_names.contains(&result.name));
+        self.companion_allowed_tools
+            .retain(|name| !group.group.tool_names.contains(name));
+        self.extra_results
+            .retain(|(index, _)| !group.group.extra_result_indices.contains(index));
+        let now = (
+            self.response.results.len(),
+            self.companion_allowed_tools.len(),
+            self.extra_results.len(),
+        );
         if old != now {
             self.truncated = true;
             self.inventory_truncated |= old.0 != now.0;
@@ -1343,24 +1417,36 @@ impl CompactOpenAiSearchProjection {
     }
 
     fn shrink_atomic_payload(&mut self, groups: &[ValidatedAtomicGroup<'_>]) -> bool {
-        if let Some(index) = self.extra_results.iter().rposition(|(index, _)|
-            !groups.iter().any(|group| group.group.extra_result_indices.contains(index))) {
+        if let Some(index) = self.extra_results.iter().rposition(|(index, _)| {
+            !groups
+                .iter()
+                .any(|group| group.group.extra_result_indices.contains(index))
+        }) {
             self.extra_results.remove(index);
             return true;
         }
-        if let Some(index) = self.companion_allowed_tools.iter().rposition(|name|
-            !groups.iter().any(|group| group.companion_names.contains(name.as_str()))) {
+        if let Some(index) = self.companion_allowed_tools.iter().rposition(|name| {
+            !groups
+                .iter()
+                .any(|group| group.companion_names.contains(name.as_str()))
+        }) {
             self.companion_allowed_tools.remove(index);
             return true;
         }
-        if let Some(index) = self.response.results.iter().rposition(|result|
-            !groups.iter().any(|group| group.inventory_names.contains(result.name.as_str()))) {
+        if let Some(index) = self.response.results.iter().rposition(|result| {
+            !groups
+                .iter()
+                .any(|group| group.inventory_names.contains(result.name.as_str()))
+        }) {
             self.response.results.remove(index);
             self.inventory_truncated = true;
             return true;
         }
         // Last resort: drop one complete group, never a dependent alone.
-        groups.iter().rev().any(|group| self.remove_atomic_group(group))
+        groups
+            .iter()
+            .rev()
+            .any(|group| self.remove_atomic_group(group))
     }
 
     fn shrink_auxiliary_payload(&mut self) -> bool {
@@ -6142,65 +6228,101 @@ mod tests {
     #[test]
     fn atomic_groups_prioritize_required_records_and_names_under_entry_caps() {
         let source = ToolSearchResponse::find_tools(
-            None, None, None,
-            vec![atomic_fixture_tool("records.apply"), atomic_fixture_tool("records.read")],
-        ).into_openai_response()
-            .with_companion_allowed_tools(
-                (0..super::COMPACT_OPENAI_MAX_COMPANION_TOOLS)
-                    .map(|i| format!("optional.{i}"))
-                    .chain(std::iter::once("records.plan".to_string())),
-            )
-            .with_extra_results(
-                (0..super::COMPACT_OPENAI_MAX_EXTRA_RESULTS)
-                    .map(|i| json!({"optional":i}))
-                    .chain(std::iter::once(json!({"required":"plan-before-apply"}))),
-            );
-        let output = source.to_compact_value_with_atomic_groups(&[
-            atomic_fixture_group(vec![super::COMPACT_OPENAI_MAX_EXTRA_RESULTS]),
-        ]).unwrap();
+            None,
+            None,
+            None,
+            vec![
+                atomic_fixture_tool("records.apply"),
+                atomic_fixture_tool("records.read"),
+            ],
+        )
+        .into_openai_response()
+        .with_companion_allowed_tools(
+            (0..super::COMPACT_OPENAI_MAX_COMPANION_TOOLS)
+                .map(|i| format!("optional.{i}"))
+                .chain(std::iter::once("records.plan".to_string())),
+        )
+        .with_extra_results(
+            (0..super::COMPACT_OPENAI_MAX_EXTRA_RESULTS)
+                .map(|i| json!({"optional":i}))
+                .chain(std::iter::once(json!({"required":"plan-before-apply"}))),
+        );
+        let output = source
+            .to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![
+                super::COMPACT_OPENAI_MAX_EXTRA_RESULTS,
+            ])])
+            .unwrap();
         let allowed = output["openai_allowed_tools"].as_array().unwrap();
         assert!(allowed.contains(&json!("records.apply")));
         assert!(allowed.contains(&json!("records.plan")));
-        assert!(output["results"].as_array().unwrap().contains(&json!({"required":"plan-before-apply"})));
+        assert!(output["results"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"required":"plan-before-apply"})));
         let original = source.openai_allowed_tools();
-        assert!(allowed.iter().all(|name| original.iter().any(|candidate| Some(candidate.as_str()) == name.as_str())));
+        assert!(allowed.iter().all(|name| original
+            .iter()
+            .any(|candidate| Some(candidate.as_str()) == name.as_str())));
         assert!(serde_json::to_vec(&output).unwrap().len() <= RANKED_SEARCH_COMPACT_MAX_BYTES);
     }
 
     #[test]
     fn atomic_group_drops_all_members_when_a_required_record_is_oversized() {
         let source = ToolSearchResponse::find_tools(
-            None, None, None,
-            vec![atomic_fixture_tool("records.apply"), atomic_fixture_tool("records.read")],
-        ).into_openai_response()
-            .with_companion_allowed_tools(["records.plan"])
-            .with_extra_results([
-                json!({"required":"plan-before-apply"}),
-                json!({"oversized":"x".repeat(super::COMPACT_OPENAI_MAX_EXTRA_RESULT_TEXT_CHARS + 1)}),
-            ]);
-        let output = source.to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![0, 1])]).unwrap();
+            None,
+            None,
+            None,
+            vec![
+                atomic_fixture_tool("records.apply"),
+                atomic_fixture_tool("records.read"),
+            ],
+        )
+        .into_openai_response()
+        .with_companion_allowed_tools(["records.plan"])
+        .with_extra_results([
+            json!({"required":"plan-before-apply"}),
+            json!({"oversized":"x".repeat(super::COMPACT_OPENAI_MAX_EXTRA_RESULT_TEXT_CHARS + 1)}),
+        ]);
+        let output = source
+            .to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![0, 1])])
+            .unwrap();
         assert_eq!(output["openai_allowed_tools"], json!(["records.read"]));
         assert_eq!(output["results"].as_array().unwrap().len(), 1);
-        assert!(output["compact_summary"]["truncation_reasons"].as_array().unwrap().contains(&json!("atomic_group_omitted")));
+        assert!(output["compact_summary"]["truncation_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("atomic_group_omitted")));
     }
 
     #[test]
     fn ranked_atomic_group_is_removed_as_one_under_byte_pressure() {
         let source = RankedToolSearchResponse {
             response: ToolSearchResponse::find_tools(
-                None, None, None,
-                vec![atomic_fixture_tool("records.apply"), atomic_fixture_tool("records.read")],
+                None,
+                None,
+                None,
+                vec![
+                    atomic_fixture_tool("records.apply"),
+                    atomic_fixture_tool("records.read"),
+                ],
             ),
             match_summary: ToolSearchMatchSummary {
-                total_matches: 2, returned_count: 2, result_limit: 20,
-                truncated: false, truncation_reasons: Vec::new(),
-                normalized_query_terms: Vec::new(), excluded_query_terms: Vec::new(),
+                total_matches: 2,
+                returned_count: 2,
+                result_limit: 20,
+                truncated: false,
+                truncation_reasons: Vec::new(),
+                normalized_query_terms: Vec::new(),
+                excluded_query_terms: Vec::new(),
                 ignored_query_terms: Vec::new(),
             },
-        }.into_openai_response()
-            .with_companion_allowed_tools(["records.plan"])
-            .with_extra_results((0..12).map(|i| json!({"record":i,"data":"x".repeat(3500)})));
-        let output = source.to_compact_value_with_atomic_groups(&[atomic_fixture_group((0..12).collect())]).unwrap();
+        }
+        .into_openai_response()
+        .with_companion_allowed_tools(["records.plan"])
+        .with_extra_results((0..12).map(|i| json!({"record":i,"data":"x".repeat(3500)})));
+        let output = source
+            .to_compact_value_with_atomic_groups(&[atomic_fixture_group((0..12).collect())])
+            .unwrap();
         // Optional payload is discarded first; the remaining atomic group cannot
         // fit, so no apply, plan or required record may survive.
         assert_eq!(output["openai_allowed_tools"], json!([]));
@@ -6213,11 +6335,17 @@ mod tests {
     #[test]
     fn disjoint_atomic_groups_do_not_leave_partial_members_at_entry_cap() {
         let source = ToolSearchResponse::find_tools(
-            None, None, None,
-            vec![atomic_fixture_tool("first.apply"), atomic_fixture_tool("second.apply")],
-        ).into_openai_response()
-            .with_companion_allowed_tools(["first.plan", "second.plan"])
-            .with_extra_results((0..33).map(|index| json!({"record":index})));
+            None,
+            None,
+            None,
+            vec![
+                atomic_fixture_tool("first.apply"),
+                atomic_fixture_tool("second.apply"),
+            ],
+        )
+        .into_openai_response()
+        .with_companion_allowed_tools(["first.plan", "second.plan"])
+        .with_extra_results((0..33).map(|index| json!({"record":index})));
         let groups = [
             super::AtomicDiscoveryGroup {
                 tool_names: vec!["first.apply".into(), "first.plan".into()],
@@ -6229,7 +6357,10 @@ mod tests {
             },
         ];
         let output = source.to_compact_value_with_atomic_groups(&groups).unwrap();
-        assert_eq!(output["openai_allowed_tools"], json!(["first.apply", "first.plan"]));
+        assert_eq!(
+            output["openai_allowed_tools"],
+            json!(["first.apply", "first.plan"])
+        );
         let records = output["results"].as_array().unwrap();
         assert_eq!(records.len(), 32);
         assert!(records.contains(&json!({"record":30})));
@@ -6242,44 +6373,81 @@ mod tests {
         for count in [0, 1, 12, 33] {
             let source = RankedToolSearchResponse {
                 response: ToolSearchResponse::find_tools(
-                    None, None, None, vec![atomic_fixture_tool("records.apply")],
+                    None,
+                    None,
+                    None,
+                    vec![atomic_fixture_tool("records.apply")],
                 ),
                 match_summary: ToolSearchMatchSummary {
-                    total_matches: 1, returned_count: 1, result_limit: 20,
-                    truncated: false, truncation_reasons: Vec::new(),
-                    normalized_query_terms: Vec::new(), excluded_query_terms: Vec::new(),
+                    total_matches: 1,
+                    returned_count: 1,
+                    result_limit: 20,
+                    truncated: false,
+                    truncation_reasons: Vec::new(),
+                    normalized_query_terms: Vec::new(),
+                    excluded_query_terms: Vec::new(),
                     ignored_query_terms: Vec::new(),
                 },
-            }.into_openai_response()
-                .with_extra_results((0..count).map(|i| json!({"record":i,"data":"x".repeat(3500)})));
-            assert_eq!(source.to_compact_value_with_atomic_groups(&[]).unwrap(), source.to_compact_value());
-            assert_eq!(source.response.to_compact_value_with_atomic_groups(&[]).unwrap(), source.response.to_compact_value());
+            }
+            .into_openai_response()
+            .with_extra_results((0..count).map(|i| json!({"record":i,"data":"x".repeat(3500)})));
+            assert_eq!(
+                source.to_compact_value_with_atomic_groups(&[]).unwrap(),
+                source.to_compact_value()
+            );
+            assert_eq!(
+                source
+                    .response
+                    .to_compact_value_with_atomic_groups(&[])
+                    .unwrap(),
+                source.response.to_compact_value()
+            );
         }
     }
 
     #[test]
     fn atomic_groups_reject_ungranted_names_overlap_and_duplicate_records() {
         let source = ToolSearchResponse::find_tools(
-            None, None, None,
+            None,
+            None,
+            None,
             vec![atomic_fixture_tool("records.apply")],
-        ).into_openai_response()
-            .with_companion_allowed_tools(["records.plan"])
-            .with_extra_results([json!({"plan":true}), json!({"plan":true})]);
+        )
+        .into_openai_response()
+        .with_companion_allowed_tools(["records.plan"])
+        .with_extra_results([json!({"plan":true}), json!({"plan":true})]);
         let unverifiable = super::AtomicDiscoveryGroup {
             tool_names: vec!["records.unlisted".into()],
             extra_result_indices: vec![0],
         };
-        assert!(source.to_compact_value_with_atomic_groups(&[unverifiable]).is_err());
-        assert!(source.to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![0])]).is_err());
-        let unique = ToolSearchResponse::find_tools(None, None, None, vec![atomic_fixture_tool("records.apply")])
-            .into_openai_response()
-            .with_companion_allowed_tools(["records.plan"])
-            .with_extra_results([json!({"plan":true})]);
-        assert!(unique.to_compact_value_with_atomic_groups(&[
-            atomic_fixture_group(vec![0]), atomic_fixture_group(vec![0])
-        ]).is_err());
-        assert!(unique.to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![1])]).is_err());
-        assert_eq!(unique.to_compact_value_with_atomic_groups(&[]).unwrap(), unique.to_compact_value());
+        assert!(source
+            .to_compact_value_with_atomic_groups(&[unverifiable])
+            .is_err());
+        assert!(source
+            .to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![0])])
+            .is_err());
+        let unique = ToolSearchResponse::find_tools(
+            None,
+            None,
+            None,
+            vec![atomic_fixture_tool("records.apply")],
+        )
+        .into_openai_response()
+        .with_companion_allowed_tools(["records.plan"])
+        .with_extra_results([json!({"plan":true})]);
+        assert!(unique
+            .to_compact_value_with_atomic_groups(&[
+                atomic_fixture_group(vec![0]),
+                atomic_fixture_group(vec![0])
+            ])
+            .is_err());
+        assert!(unique
+            .to_compact_value_with_atomic_groups(&[atomic_fixture_group(vec![1])])
+            .is_err());
+        assert_eq!(
+            unique.to_compact_value_with_atomic_groups(&[]).unwrap(),
+            unique.to_compact_value()
+        );
     }
 
     #[test]
