@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Local synthetic CLI qualification; no real endpoint, credential or data."""
+import http.server
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def openssl(*args):
+    subprocess.run(
+        ["openssl", *map(str, args)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+        timeout=20,
+    )
+
+
+def make_pki(root):
+    ca_key, ca = root / "ca.key", root / "ca.pem"
+    openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=Disposable Synthetic Fixture CA", "-keyout", ca_key,
+        "-out", ca, "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-addext", "subjectKeyIdentifier=hash",
+    )
+    for name, usage, san in [
+        ("server", "serverAuth", "IP:127.0.0.1"),
+        ("client", "clientAuth", "DNS:synthetic-client.invalid"),
+    ]:
+        key, csr, cert = (root / f"{name}.{ext}" for ext in ("key", "csr", "pem"))
+        extensions = root / f"{name}.ext"
+        extensions.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature,keyEncipherment\n"
+            f"extendedKeyUsage={usage}\nsubjectAltName={san}\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
+            encoding="ascii",
+        )
+        openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj",
+                f"/CN=Disposable Synthetic {name}", "-keyout", key, "-out", csr)
+        openssl("x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                "-CAcreateserial", "-days", "1", "-extfile", extensions, "-out", cert)
+    identity = root / "identity.pem"
+    identity.write_bytes((root / "client.pem").read_bytes() + (root / "client.key").read_bytes())
+    identity.chmod(0o600)
+    return ca, identity
+
+
+class Fixture(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, root, ca):
+        self.receipts = []
+        self.rejected = False
+        self.lock = threading.Lock()
+        super().__init__(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(root / "server.pem", root / "server.key")
+        tls.load_verify_locations(cafile=ca)
+        tls.verify_mode = ssl.CERT_REQUIRED
+        self.socket = tls.wrap_socket(self.socket, server_side=True)
+
+    def handle_error(self, request, client_address):
+        # No raw request, endpoint or credential text in fixture output.
+        self.receipts.append(("fixture_error", False))
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 5
+
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        if self.path not in ("/v1/logs", "/v1/metrics"):
+            self.send_error(404)
+            return
+        n = int(self.headers.get("Content-Length", "0"))
+        if not 0 < n <= 1024 * 1024 or self.headers.get("Content-Type") != "application/x-protobuf":
+            self.send_error(400)
+            return
+        if len(self.rfile.read(n)) != n:
+            self.send_error(400)
+            return
+        with self.server.lock:
+            rejected = self.server.rejected
+            self.server.receipts.append((self.path, rejected))
+        self.send_response(503 if rejected else 200)
+        self.send_header("Content-Type", "application/x-protobuf")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+
+def cli(binary, mode, prefix, count, config=None, expect=0):
+    args = [str(binary), mode, prefix, str(count), "synthetic.fixture"]
+    if config is not None:
+        args.append(str(config))
+    # Explicit fictional fixture only; do not inherit ambient OTLP settings.
+    environment = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+    result = subprocess.run(
+        args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        env=environment, timeout=40, check=False,
+    )
+    assert result.returncode == expect, "synthetic CLI returned unexpected exit status"
+    if expect == 0:
+        assert not result.stderr, "synthetic CLI emitted an unexpected diagnostic"
+        report = json.loads(result.stdout)
+        assert report["fixture"] == "synthetic_otlp_acceptance_v1"
+        assert report["mode"] == mode and report["calls"] == count
+        assert report["backend_reconciliation"] == "not_performed"
+        assert len(report["fictional_receipts"]) == count
+        assert len({item["request_id"] for item in report["fictional_receipts"]}) == count
+        timing = report["call_ns"]
+        assert 0 <= timing["min"] <= timing["p50"] <= timing["p95"] <= timing["p99"] <= timing["max"]
+        assert not any(field in report for field in ("origin", "ca_pem_path", "identity_pem_path", "service_name"))
+        return report
+    assert not result.stdout, "invalid CLI input unexpectedly produced a receipt"
+    return None
+
+
+def main():
+    binary = Path(sys.argv[1]).resolve(strict=True)
+    # The only network receiver is the explicit ephemeral local TLS fixture.
+    with tempfile.TemporaryDirectory(prefix="synthetic-otel-cli-") as tmp:
+        root = Path(tmp)
+        ca, identity = make_pki(root)
+        server = Fixture(root, ca)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            config = root / "fixture.json"
+            values = {
+                "origin": f"https://127.0.0.1:{server.server_port}",
+                "ca_pem_path": str(ca),
+                "identity_pem_path": str(identity),
+                "service_name": "synthetic-fixture",
+            }
+            config.write_text(json.dumps(values), encoding="utf8")
+            config.chmod(0o600)
+
+            off = cli(binary, "off", "000000000001", 4)
+            assert off["local_success"] and off["local_stats"] is None
+            assert all(entry["attempt_queue"] == "disabled" and entry["logical_queue"] == "disabled"
+                       for entry in off["fictional_receipts"])
+            assert server.receipts == []
+            cli(binary, "off", "000000000001", 65, expect=1)
+            cli(binary, "off", "000000000001", 1, config, expect=1)
+            bad = root / "bad.json"
+            bad.write_text(json.dumps({**values, "extra": "fictional-ignored"}), encoding="utf8")
+            cli(binary, "on", "000000000002", 1, bad, expect=1)
+            assert server.receipts == []
+
+            on = cli(binary, "on", "000000000003", 4, config)
+            assert on["local_success"]
+            stats = on["local_stats"]
+            assert stats["submitted"] == stats["queued"] == stats["logs_export_ok"] == 8
+            assert stats["logs_export_error"] == stats["dropped_full"] == stats["dropped_closed"] == 0
+            assert stats["metric_export_ok"] >= 1 and stats["metric_export_error"] == 0
+            with server.lock:
+                assert server.receipts.count(("/v1/logs", False)) == 8
+                assert server.receipts.count(("/v1/metrics", False)) >= 1
+                assert all(path in ("/v1/logs", "/v1/metrics") and not rejected
+                           for path, rejected in server.receipts)
+                server.rejected = True
+
+            # A deliberately rejecting TLS receiver, not a durable backend outage.
+            outage = cli(binary, "outage", "000000000004", 4, config)
+            stats = outage["local_stats"]
+            assert not outage["local_success"] and stats["submitted"] == 8
+            assert stats["logs_export_ok"] == 0 and stats["logs_export_error"] > 0
+            assert stats["metric_export_ok"] == 0 and stats["metric_export_error"] > 0
+            with server.lock:
+                assert any(path == "/v1/logs" and rejected for path, rejected in server.receipts)
+                assert any(path == "/v1/metrics" and rejected for path, rejected in server.receipts)
+                assert not any(path == "fixture_error" for path, _ in server.receipts)
+            print("Synthetic CLI off/config bounds/on mTLS/receiver rejection PASS; no durable receipt claim.")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            assert not thread.is_alive(), "synthetic TLS fixture did not stop"
+
+
+if __name__ == "__main__":
+    main()
