@@ -477,8 +477,8 @@ fn parse_cursor(cursor: &str) -> Result<usize, PaginationError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchedListPage, ListDrainError, ListDrainLimits, PaginationError, collect_paginated_list,
-        paginate_list,
+        collect_paginated_list, paginate_list, FetchedListPage, ListDrainError, ListDrainLimits,
+        PaginationError,
     };
     use rmcp::model::PaginatedRequestParams;
     use std::cell::RefCell;
@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_pauses_at_boundary_and_resumes_empty_opaque_cursor() {
-        use super::{PageWalkOutcome, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkOutcome, PageWalkProgress};
         let mut got = Vec::new();
         let first = poll_ready(walk_paginated_list(
             ListDrainLimits::new(1, 10),
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_item_budget_pauses_only_at_complete_boundary() {
-        use super::{PageWalkOutcome, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkOutcome, PageWalkProgress};
         let result = poll_ready(walk_paginated_list(
             ListDrainLimits::new(3, 2),
             None,
@@ -734,7 +734,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_rejects_overflow_before_partial_page_processing() {
-        use super::{PageWalkError, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
         let mut pages = VecDeque::from([
             FetchedListPage::new(vec![1], Some("next".into())),
             FetchedListPage::new(vec![2, 3], None),
@@ -762,7 +762,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_rejects_cycle_before_processing_repeated_page() {
-        use super::{PageWalkError, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
         let mut calls = 0;
         let result = poll_ready(walk_paginated_list(
             ListDrainLimits::new(3, 10),
@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_rejects_multi_hop_cursor_cycle() {
-        use super::{PageWalkError, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
         let mut pages = VecDeque::from([
             FetchedListPage::new(vec![1], Some("a".into())),
             FetchedListPage::new(vec![2], Some("b".into())),
@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_fetch_failure_retains_only_completed_callback_progress() {
-        use super::{PageWalkError, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
         let mut requested = Vec::new();
         let mut processed = Vec::new();
         let result = poll_ready(walk_paginated_list(
@@ -851,7 +851,7 @@ mod tests {
 
     #[test]
     fn incremental_walk_callback_failure_and_zero_limits_are_explicit() {
-        use super::{PageWalkError, PageWalkProgress, walk_paginated_list};
+        use super::{walk_paginated_list, PageWalkError, PageWalkProgress};
         let result = poll_ready(walk_paginated_list(
             ListDrainLimits::new(2, 10),
             None,
