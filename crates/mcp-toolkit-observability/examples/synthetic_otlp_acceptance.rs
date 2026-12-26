@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 const MAX_CONFIG_BYTES: usize = 8192;
 const MAX_PEM_BYTES: usize = 256 * 1024;
 const MAX_CALLS: usize = 64;
+const QUEUE_CAPACITY: usize = 8;
+const PACED_MS: u64 = 750;
+const BURST_MS: u64 = 15;
 const FALLBACK_FIXTURE_NAME: &str = "synthetic.unregistered";
 
 fn bounded_file(path: &Path, max: usize) -> Result<Vec<u8>, &'static str> {
@@ -96,7 +99,7 @@ fn fixture_runtime(path: &Path) -> Result<PrivateOtelRuntime, &'static str> {
     let runtime = PrivateOtelRuntime::new(
         service,
         PrivateOtelConfig {
-            queue_capacity: 8,
+            queue_capacity: QUEUE_CAPACITY,
             metric_interval: Duration::from_secs(3600),
         },
         exporters.logs,
@@ -129,12 +132,12 @@ fn percentile(sorted: &[u128], p: usize) -> u128 {
 }
 
 fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
-    if args.len() < 4 || args.len() > 5 {
-        return Err("usage: synthetic_otlp_acceptance off|on|outage HEX12 COUNT SYNTHETIC_TOOL [fixture-config.json]");
+    if args.len() < 5 || args.len() > 6 {
+        return Err("usage: synthetic_otlp_acceptance off|on|outage HEX12 COUNT SYNTHETIC_TOOL paced|burst [fixture-config.json]");
     }
     let mode = args[0].as_str();
     let networked = matches!(mode, "on" | "outage");
-    if !(mode == "off" && args.len() == 4 || networked && args.len() == 5) {
+    if !(mode == "off" && args.len() == 5 || networked && args.len() == 6) {
         return Err("invalid fixture mode or argument count");
     }
     let prefix = &args[1];
@@ -152,8 +155,14 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
     if !fallback && !synthetic_label(tool) {
         return Err("fixture tool label must be synthetic or the generic fallback");
     }
+    let cadence = args[4].as_str();
+    let cadence_ms = match cadence {
+        "paced" => PACED_MS,
+        "burst" => BURST_MS,
+        _ => return Err("invalid fixture cadence"),
+    };
     let runtime = if networked {
-        Some(fixture_runtime(Path::new(&args[4]))?)
+        Some(fixture_runtime(Path::new(&args[5]))?)
     } else {
         // Off does not read any endpoint/TLS config or initialize an exporter.
         None
@@ -213,7 +222,7 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
             "logical_queue": logical_queue,
         }));
         // Equal pacing for all modes; not part of per-call timing.
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(cadence_ms));
     }
     let workload_ms = wall.elapsed().as_millis();
     timings.sort_unstable();
@@ -249,7 +258,10 @@ fn benchmark(args: &[String]) -> Result<(Value, bool), &'static str> {
     // No endpoint, paths, credentials, payload, service/labels or remote text
     // appear in the receipt. The operator separately queries fictional IDs.
     let result = json!({
-        "fixture": "synthetic_otlp_acceptance_v1",
+        "fixture": "synthetic_otlp_acceptance_v2",
+        "cadence": cadence,
+        "cadence_ms": cadence_ms,
+        "queue_capacity": QUEUE_CAPACITY,
         "mode": mode,
         "calls": count,
         "local_success": local_ok,
@@ -310,20 +322,33 @@ mod tests {
 
     #[test]
     fn off_is_config_free_and_count_bounded() {
-        let args = ["off", "0123456789ab", "2", "synthetic.fixture"].map(str::to_owned);
+        let args = ["off", "0123456789ab", "2", "synthetic.fixture", "burst"].map(str::to_owned);
         let (report, success) = benchmark(&args).unwrap();
         assert!(success);
         assert!(report["local_stats"].is_null());
+        assert_eq!(report["cadence"], "burst");
+        assert_eq!(report["cadence_ms"], BURST_MS);
+        assert_eq!(report["queue_capacity"], QUEUE_CAPACITY);
         assert_eq!(report["fictional_receipts"].as_array().unwrap().len(), 2);
         assert_eq!(report["fictional_receipts"][0]["attempt_queue"], "disabled");
-        let fallback_args = ["off", "0123456789ac", "1", "_OTHER"].map(str::to_owned);
+        let fallback_args = ["off", "0123456789ac", "1", "_OTHER", "burst"].map(str::to_owned);
         assert!(benchmark(&fallback_args).unwrap().1);
-        assert!(
-            benchmark(&["off", "0123456789ab", "65", "synthetic.fixture"].map(str::to_owned))
-                .is_err()
-        );
+        let invalid = ["off", "0123456789ab", "1", "synthetic.fixture", "fast"].map(str::to_owned);
+        assert!(benchmark(&invalid).is_err());
         assert!(benchmark(
-            &["off", "0123456789ab", "1", "synthetic.fixture", "ignored"].map(str::to_owned)
+            &["off", "0123456789ab", "65", "synthetic.fixture", "burst"].map(str::to_owned)
+        )
+        .is_err());
+        assert!(benchmark(
+            &[
+                "off",
+                "0123456789ab",
+                "1",
+                "synthetic.fixture",
+                "burst",
+                "ignored"
+            ]
+            .map(str::to_owned)
         )
         .is_err());
     }

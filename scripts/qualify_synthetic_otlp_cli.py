@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 def openssl(*args):
@@ -63,6 +64,7 @@ class Fixture(http.server.ThreadingHTTPServer):
         self.fallback_receipts = []
         self.raw_fallback_leak = False
         self.rejected = False
+        self.delay_logs_seconds = 0.0
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), Handler)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -98,11 +100,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         with self.server.lock:
             rejected = self.server.rejected
+            delay = self.server.delay_logs_seconds if self.path == "/v1/logs" else 0.0
             self.server.receipts.append((self.path, rejected))
             if b"_OTHER" in body:
                 self.server.fallback_receipts.append((self.path, rejected))
             if b"synthetic.unregistered" in body:
                 self.server.raw_fallback_leak = True
+        if delay:
+            time.sleep(delay)
         self.send_response(503 if rejected else 200)
         self.send_header("Content-Type", "application/x-protobuf")
         self.send_header("Content-Length", "0")
@@ -110,8 +115,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def cli(binary, mode, prefix, count, config=None, expect=0, tool="synthetic.fixture"):
-    args = [str(binary), mode, prefix, str(count), tool]
+def cli(binary, mode, prefix, count, config=None, expect=0, tool="synthetic.fixture", cadence="paced", receipt=False):
+    args = [str(binary), mode, prefix, str(count), tool, cadence]
     if config is not None:
         args.append(str(config))
     # Explicit fictional fixture only; do not inherit ambient OTLP settings.
@@ -121,11 +126,13 @@ def cli(binary, mode, prefix, count, config=None, expect=0, tool="synthetic.fixt
         env=environment, timeout=40, check=False,
     )
     assert result.returncode == expect, "synthetic CLI returned unexpected exit status"
-    if expect == 0:
+    if expect == 0 or receipt:
         assert not result.stderr, "synthetic CLI emitted an unexpected diagnostic"
         report = json.loads(result.stdout)
-        assert report["fixture"] == "synthetic_otlp_acceptance_v1"
+        assert report["fixture"] == "synthetic_otlp_acceptance_v2"
         assert report["mode"] == mode and report["calls"] == count
+        assert report["cadence"] == cadence and report["cadence_ms"] == {"paced": 750, "burst": 15}[cadence]
+        assert report["queue_capacity"] == 8
         assert report["backend_reconciliation"] == "not_performed"
         assert len(report["fictional_receipts"]) == count
         assert len({item["request_id"] for item in report["fictional_receipts"]}) == count
@@ -163,6 +170,7 @@ def main():
                        for entry in off["fictional_receipts"])
             assert server.receipts == []
             cli(binary, "off", "000000000001", 65, expect=1)
+            cli(binary, "off", "000000000001", 1, expect=1, cadence="fast")
             cli(binary, "off", "000000000001", 1, config, expect=1)
             bad = root / "bad.json"
             bad.write_text(json.dumps({**values, "extra": "fictional-ignored"}), encoding="utf8")
@@ -182,20 +190,40 @@ def main():
                            for path, rejected in server.receipts)
                 assert not server.fallback_receipts and not server.raw_fallback_leak
 
-            fallback_off = cli(binary, "off", "000000000004", 4, tool="_OTHER")
+            fallback_off = cli(binary, "off", "000000000004", 8, tool="_OTHER")
             assert fallback_off["local_success"] and fallback_off["local_stats"] is None
-            fallback_on = cli(binary, "on", "000000000005", 4, config, tool="_OTHER")
-            assert fallback_on["local_success"] and fallback_on["local_stats"]["logs_export_ok"] == 8
+            fallback_on = cli(binary, "on", "000000000005", 8, config, tool="_OTHER")
+            assert fallback_on["local_success"] and fallback_on["local_stats"]["logs_export_ok"] == 16
             with server.lock:
-                assert server.fallback_receipts.count(("/v1/logs", False)) == 8
+                assert server.fallback_receipts.count(("/v1/logs", False)) == 16
                 assert server.fallback_receipts.count(("/v1/metrics", False)) >= 1
                 assert not server.raw_fallback_leak
+                server.delay_logs_seconds = 0.8
+                before = server.receipts.count(("/v1/logs", False))
+
+            # Separate rapid overload observation; deliberately slow the local
+            # fictional receiver, keep the same queue capacity and preserve
+            # nonzero exit/local_success=false for a dropped fact.
+            burst = cli(binary, "on", "000000000007", 8, config, expect=1,
+                        tool="_OTHER", cadence="burst", receipt=True)
+            stats = burst["local_stats"]
+            dispositions = [entry[key] for entry in burst["fictional_receipts"]
+                            for key in ("attempt_queue", "logical_queue")]
+            assert not burst["local_success"] and stats["submitted"] == 16
+            assert stats["dropped_full"] > 0 and stats["dropped_closed"] == 0
+            assert dispositions.count("full") == stats["dropped_full"]
+            assert dispositions.count("accepted") == stats["queued"] == stats["logs_export_ok"]
+            assert stats["queued"] + stats["dropped_full"] == 16
+            assert stats["logs_export_error"] == 0
+            with server.lock:
+                assert server.receipts.count(("/v1/logs", False)) - before == stats["queued"]
+                server.delay_logs_seconds = 0.0
                 server.rejected = True
 
             # A deliberately rejecting TLS receiver, not a durable backend outage.
-            outage = cli(binary, "outage", "000000000006", 4, config, tool="_OTHER")
+            outage = cli(binary, "outage", "000000000006", 8, config, tool="_OTHER")
             stats = outage["local_stats"]
-            assert not outage["local_success"] and stats["submitted"] == 8
+            assert not outage["local_success"] and stats["submitted"] == 16
             assert stats["logs_export_ok"] == 0 and stats["logs_export_error"] > 0
             assert stats["metric_export_ok"] == 0 and stats["metric_export_error"] > 0
             with server.lock:
@@ -203,7 +231,13 @@ def main():
                 assert any(path == "/v1/metrics" and rejected for path, rejected in server.receipts)
                 assert not any(path == "fixture_error" for path, _ in server.receipts)
                 assert not server.raw_fallback_leak
-            print("Synthetic CLI off/config bounds/on mTLS/typed fallback/receiver rejection PASS; no durable receipt claim.")
+                server.rejected = False
+                before_recovery = server.receipts.count(("/v1/logs", False))
+            recovery = cli(binary, "on", "000000000008", 8, config, tool="_OTHER")
+            assert recovery["local_success"] and recovery["local_stats"]["logs_export_ok"] == 16
+            with server.lock:
+                assert server.receipts.count(("/v1/logs", False)) - before_recovery == 16
+            print("Synthetic CLI paced off/on/typed fallback, bounded burst drops, receiver rejection and recovery PASS; no durable receipt claim.")
         finally:
             server.shutdown()
             server.server_close()
