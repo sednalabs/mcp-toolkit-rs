@@ -1037,7 +1037,9 @@ async fn concurrent_native_readbacks_publish_in_manager_read_order() {
             },
         )
         .expect("task");
-    let context = context_rx.recv().expect("context");
+    let context = context_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("context");
     context.set_status_message("before");
     let binding = authority
         .binding_for(&owner, &task.task_id)
