@@ -1021,3 +1021,84 @@ async fn observer_releases_stale_bindings_after_rmcp_global_sweep() {
     assert!(authority.manager.get_task(&first.task_id).is_err());
     assert!(authority.manager.get_task(&second.task_id).is_err());
 }
+
+#[tokio::test]
+async fn concurrent_native_readbacks_publish_in_manager_read_order() {
+    let authority = TaskAuthority::new(test_config());
+    let owner = principal("read-order-owner");
+    let (context_tx, context_rx) = std::sync::mpsc::channel();
+    let task = authority
+        .spawn_for_principal(
+            owner.clone(),
+            TaskOptions::new().with_ttl_ms(None),
+            move |ctx| {
+                context_tx.send(ctx).expect("native context");
+                Box::pin(std::future::pending::<Result<CallToolResult, TaskExit>>())
+            },
+        )
+        .expect("task");
+    let context = context_rx.recv().expect("context");
+    context.set_status_message("before");
+    let binding = authority
+        .binding_for(&owner, &task.task_id)
+        .expect("binding");
+
+    // Use OS threads so the test can control ordering without suspending a
+    // synchronous read on a Tokio executor or requiring timing assumptions.
+    let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
+
+    let (first, second) = std::thread::scope(|scope| {
+        let read_authority = &authority;
+        let read_binding = &binding;
+        let read_task_id = &task.task_id;
+        let first = scope.spawn(move || {
+            read_authority
+                .observe_current_with_readback(read_binding, read_task_id, || {
+                    let native = read_authority.manager.get_task(read_task_id)?;
+                    assert_eq!(native.task.status_message.as_deref(), Some("before"));
+                    captured_tx.send(()).expect("captured");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("release");
+                    Ok(native)
+                })
+                .expect("first readback")
+        });
+
+        captured_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("captured first");
+        assert!(matches!(
+            binding.read_gate.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        context.set_status_message("after");
+        let next_authority = &authority;
+        let next_owner = &owner;
+        let next_task_id = &task.task_id;
+        let second = scope.spawn(move || {
+            attempted_tx.send(()).expect("second attempt");
+            next_authority
+                .get_task_for_principal(next_owner, next_task_id)
+                .expect("second readback")
+        });
+        attempted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("second attempted");
+        release_tx.send(()).expect("release first");
+        (
+            first.join().expect("first join"),
+            second.join().expect("second join"),
+        )
+    });
+
+    assert_eq!(first.task.task.status_message.as_deref(), Some("before"));
+    assert_eq!(second.task.task.status_message.as_deref(), Some("after"));
+    assert!(second.revision > first.revision);
+    let retained = binding.snapshot().expect("retained snapshot");
+    assert_eq!(retained.revision, second.revision);
+    assert_eq!(retained.task, second.task);
+    authority.shutdown();
+}
