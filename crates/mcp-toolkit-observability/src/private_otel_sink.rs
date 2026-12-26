@@ -1,0 +1,733 @@
+//! Explicit native OpenTelemetry metrics plus a bounded private usage-log sink.
+//!
+//! This is an opt-in alternative to recording invocation fact facade metrics.
+//! The application supplies already configured exporters. No endpoint, proxy,
+//! header, global recorder, or credentials are selected by this module.
+
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
+
+use opentelemetry::logs::{LogRecord, Logger, LoggerProvider, Severity};
+use opentelemetry::metrics::{Counter, Histogram, MeterProvider};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLoggerProvider};
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+use opentelemetry_sdk::Resource;
+
+use crate::invocation_facts::{
+    AttemptFact, InvocationContext, InvocationFact, InvocationOperation, InvocationOutcome,
+    RegisteredToolLabel, INVOCATION_FACT_VERSION,
+};
+
+const MAX_QUEUE_CAPACITY: usize = 4096;
+const METRIC_SCOPE: &str = "mcp-toolkit.invocation-facts";
+const LOG_EVENT: &str = "mcp_toolkit_invocation_fact_v1";
+
+/// Bounded configuration for the caller-owned native SDK providers.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct PrivateOtelConfig {
+    /// Maximum pending log facts (in addition to one worker-held fact).
+    pub queue_capacity: usize,
+    /// Metric SDK collection interval.
+    pub metric_interval: Duration,
+}
+
+/// Without valid bounds, no runtime is started.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum PrivateOtelInitError {
+    InvalidConfig,
+    WorkerUnavailable,
+}
+
+impl fmt::Display for PrivateOtelInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig => f.write_str("invalid private telemetry configuration"),
+            Self::WorkerUnavailable => f.write_str("private telemetry log worker unavailable"),
+        }
+    }
+}
+
+impl std::error::Error for PrivateOtelInitError {}
+
+/// Acknowledges only local queue admission, never durable backend delivery.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum QueueDisposition {
+    Accepted,
+    Full,
+    Closed,
+}
+
+/// Process-local cumulative health counters.
+///
+/// During concurrent submission counters are not an atomic snapshot. The
+/// final shutdown report reconciles quiescent submissions and export results.
+/// OTel success means the exporter returned success, not durable ingestion.
+#[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
+pub struct PrivateOtelStats {
+    pub submitted: u64,
+    pub queued: u64,
+    pub dropped_full: u64,
+    pub dropped_closed: u64,
+    pub logs_export_ok: u64,
+    pub logs_export_error: u64,
+    pub metric_export_ok: u64,
+    pub metric_export_error: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    submitted: AtomicU64,
+    queued: AtomicU64,
+    dropped_full: AtomicU64,
+    dropped_closed: AtomicU64,
+    logs_export_ok: AtomicU64,
+    logs_export_error: AtomicU64,
+    metric_export_ok: AtomicU64,
+    metric_export_error: AtomicU64,
+}
+
+fn increment(value: &AtomicU64, amount: u64) {
+    let _ = value.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(amount))
+    });
+}
+
+impl Counters {
+    fn snapshot(&self) -> PrivateOtelStats {
+        PrivateOtelStats {
+            submitted: self.submitted.load(Ordering::Relaxed),
+            queued: self.queued.load(Ordering::Relaxed),
+            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            dropped_closed: self.dropped_closed.load(Ordering::Relaxed),
+            logs_export_ok: self.logs_export_ok.load(Ordering::Relaxed),
+            logs_export_error: self.logs_export_error.load(Ordering::Relaxed),
+            metric_export_ok: self.metric_export_ok.load(Ordering::Relaxed),
+            metric_export_error: self.metric_export_error.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Final local drain and provider shutdown result. A healthy result still
+/// requires backend receipt reconciliation for any stronger accounting claim.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct PrivateOtelShutdown {
+    pub stats: PrivateOtelStats,
+    pub log_worker_ok: bool,
+    pub metric_shutdown_ok: bool,
+}
+
+struct CountedLogs<E> {
+    inner: E,
+    counters: Arc<Counters>,
+}
+
+impl<E> fmt::Debug for CountedLogs<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CountedLogs(<caller-owned exporter>)")
+    }
+}
+
+// Never put an exporter error's arbitrary message into SDK processor logs.
+fn closed_export_error() -> OTelSdkError {
+    OTelSdkError::InternalFailure("private telemetry exporter failed".into())
+}
+
+impl<E: LogExporter> LogExporter for CountedLogs<E> {
+    async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
+        let n = u64::try_from(batch.iter().count()).unwrap_or(u64::MAX);
+        if self.inner.export(batch).await.is_ok() {
+            increment(&self.counters.logs_export_ok, n);
+            Ok(())
+        } else {
+            increment(&self.counters.logs_export_error, n);
+            Err(closed_export_error())
+        }
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner
+            .shutdown_with_timeout(timeout)
+            .map_err(|_| closed_export_error())
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
+}
+
+struct CountedMetrics<E> {
+    inner: E,
+    counters: Arc<Counters>,
+}
+
+impl<E: PushMetricExporter> PushMetricExporter for CountedMetrics<E> {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        if self.inner.export(metrics).await.is_ok() {
+            increment(&self.counters.metric_export_ok, 1);
+            Ok(())
+        } else {
+            increment(&self.counters.metric_export_error, 1);
+            Err(closed_export_error())
+        }
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush().map_err(|_| closed_export_error())
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner
+            .shutdown_with_timeout(timeout)
+            .map_err(|_| closed_export_error())
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.inner.temporality()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Logical { cache: &'static str, attempts: u32 },
+    Attempt { ordinal: u32 },
+}
+
+// Private owned snapshot containing only facts from the typed contract.
+// Deliberately no Debug, arbitrary attribute injection, or public construction.
+struct OwnedFact {
+    request_id: String,
+    parent_id: Option<String>,
+    role: &'static str,
+    transport: &'static str,
+    operation: &'static str,
+    tool: String,
+    outcome: &'static str,
+    duration: Duration,
+    observed_at: SystemTime,
+    kind: Kind,
+}
+
+impl OwnedFact {
+    fn new(
+        context: &InvocationContext,
+        operation: InvocationOperation,
+        tool: &RegisteredToolLabel,
+        outcome: InvocationOutcome,
+        duration: Duration,
+        kind: Kind,
+    ) -> Self {
+        Self {
+            request_id: context.request_id().as_str().to_owned(),
+            parent_id: context.parent_id().map(|id| id.as_str().to_owned()),
+            role: context.role().as_str(),
+            transport: context.transport().as_str(),
+            operation: operation.as_str(),
+            tool: tool.as_str().to_owned(),
+            outcome: outcome.as_str(),
+            duration,
+            observed_at: SystemTime::now(),
+            kind,
+        }
+    }
+
+    fn logical(fact: InvocationFact) -> Self {
+        Self::new(
+            fact.context(),
+            fact.operation(),
+            fact.tool(),
+            fact.outcome(),
+            fact.duration(),
+            Kind::Logical {
+                cache: fact.cache().as_str(),
+                attempts: fact.attempts_started(),
+            },
+        )
+    }
+
+    fn attempt(fact: AttemptFact<'_>) -> Self {
+        Self::new(
+            fact.context(),
+            fact.operation(),
+            fact.tool(),
+            fact.outcome(),
+            fact.duration(),
+            Kind::Attempt {
+                ordinal: fact.ordinal(),
+            },
+        )
+    }
+
+    fn emit(self, logger: &impl Logger) {
+        let mut record = logger.create_log_record();
+        record.set_event_name(LOG_EVENT);
+        record.set_timestamp(self.observed_at);
+        record.set_observed_timestamp(SystemTime::now());
+        record.set_severity_number(Severity::Info);
+        record.set_body(LOG_EVENT.into());
+        record.add_attribute("schema_version", i64::from(INVOCATION_FACT_VERSION));
+        // Service/issuer scope is part of reconciliation, not global authority.
+        let (event_id, fact_kind) = match self.kind {
+            Kind::Logical { cache, attempts } => {
+                record.add_attribute("cache", cache);
+                record.add_attribute("attempts_started", i64::from(attempts));
+                (format!("{}:logical", self.request_id), "logical")
+            }
+            Kind::Attempt { ordinal } => {
+                record.add_attribute("attempt_ordinal", i64::from(ordinal));
+                (format!("{}:attempt:{ordinal}", self.request_id), "attempt")
+            }
+        };
+        record.add_attribute("event_id", event_id);
+        record.add_attribute("fact_kind", fact_kind);
+        record.add_attribute("request_id", self.request_id);
+        if let Some(parent) = self.parent_id {
+            record.add_attribute("parent_id", parent);
+        }
+        record.add_attribute("role", self.role);
+        record.add_attribute("transport", self.transport);
+        record.add_attribute("operation", self.operation);
+        record.add_attribute("tool", self.tool);
+        record.add_attribute("outcome", self.outcome);
+        // Fractional milliseconds retain sub-ms duration; never wall-clock subtraction.
+        record.add_attribute("duration_ms", self.duration.as_secs_f64() * 1000.0);
+        logger.emit(record);
+    }
+
+    fn metric_attributes(&self) -> Vec<KeyValue> {
+        let mut attributes = vec![
+            KeyValue::new("role", self.role),
+            KeyValue::new("transport", self.transport),
+            KeyValue::new("operation", self.operation),
+            KeyValue::new("tool", self.tool.clone()),
+            KeyValue::new("outcome", self.outcome),
+        ];
+        if let Kind::Logical { cache, .. } = self.kind {
+            attributes.push(KeyValue::new("cache", cache));
+        }
+        attributes
+    }
+}
+
+struct NativeMetrics {
+    logical_count: Counter<u64>,
+    logical_duration: Histogram<f64>,
+    attempt_count: Counter<u64>,
+    attempt_duration: Histogram<f64>,
+}
+
+impl NativeMetrics {
+    fn new(provider: &SdkMeterProvider) -> Self {
+        let meter = provider.meter(METRIC_SCOPE);
+        Self {
+            logical_count: meter.u64_counter("mcp.toolkit.invocations").build(),
+            logical_duration: meter
+                .f64_histogram("mcp.toolkit.invocation.duration")
+                .with_unit("s")
+                .build(),
+            attempt_count: meter.u64_counter("mcp.toolkit.invocation.attempts").build(),
+            attempt_duration: meter
+                .f64_histogram("mcp.toolkit.invocation.attempt.duration")
+                .with_unit("s")
+                .build(),
+        }
+    }
+
+    fn record(&self, fact: &OwnedFact) {
+        // Do not inherit an ambient trace/baggage context into metric exemplars.
+        let _context = Context::new().attach();
+        let attributes = fact.metric_attributes();
+        let seconds = fact.duration.as_secs_f64();
+        match fact.kind {
+            Kind::Logical { .. } => {
+                self.logical_count.add(1, &attributes);
+                self.logical_duration.record(seconds, &attributes);
+            }
+            Kind::Attempt { .. } => {
+                self.attempt_count.add(1, &attributes);
+                self.attempt_duration.record(seconds, &attributes);
+            }
+        }
+    }
+}
+
+/// Explicit opt-in native SDK integration. No global provider or recorder.
+///
+/// Exporters must be compatible with SDK-owned blocking worker threads and
+/// enforce their own finite timeout. The caller configures destinations,
+/// transport, credentials, TLS, privacy policy, and service identity outside
+/// this module. No production identity is inferred from correlation values.
+pub struct PrivateOtelRuntime {
+    sender: SyncSender<OwnedFact>,
+    worker: JoinHandle<bool>,
+    provider: SdkMeterProvider,
+    metrics: NativeMetrics,
+    counters: Arc<Counters>,
+}
+
+impl PrivateOtelRuntime {
+    /// Explicitly starts native meter collection and a bounded log worker.
+    ///
+    /// `service_name` is a trusted non-secret configured service label.
+    /// Use this **instead of** the fact's facade `record_metrics` method.
+    /// Both exporters are caller-owned and neither an endpoint nor an
+    /// ambient header is read or configured by this module.
+    ///
+    /// # Errors
+    /// Returns a closed configuration/startup error without exporter details.
+    pub fn new<L, M>(
+        service_name: &str,
+        config: PrivateOtelConfig,
+        log_exporter: L,
+        metric_exporter: M,
+    ) -> Result<Self, PrivateOtelInitError>
+    where
+        L: LogExporter + 'static,
+        M: PushMetricExporter,
+    {
+        if service_name.is_empty()
+            || service_name.len() > 64
+            || !service_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || !(1..=MAX_QUEUE_CAPACITY).contains(&config.queue_capacity)
+            || config.metric_interval < Duration::from_secs(1)
+            || config.metric_interval > Duration::from_secs(3600)
+        {
+            return Err(PrivateOtelInitError::InvalidConfig);
+        }
+
+        let resource = Resource::builder_empty()
+            .with_service_name(service_name.to_owned())
+            .build();
+        let counters = Arc::new(Counters::default());
+        let logger_provider = SdkLoggerProvider::builder()
+            .with_resource(resource.clone())
+            .with_simple_exporter(CountedLogs {
+                inner: log_exporter,
+                counters: counters.clone(),
+            })
+            .build();
+        let (sender, receiver) = mpsc::sync_channel::<OwnedFact>(config.queue_capacity);
+        let worker = thread::Builder::new()
+            .name("mcp-private-otel-logs".to_owned())
+            .spawn(move || {
+                let logger = logger_provider.logger(METRIC_SCOPE);
+                for fact in receiver {
+                    fact.emit(&logger);
+                }
+                logger_provider.shutdown().is_ok()
+            })
+            .map_err(|_| PrivateOtelInitError::WorkerUnavailable)?;
+
+        let reader = PeriodicReader::builder(CountedMetrics {
+            inner: metric_exporter,
+            counters: counters.clone(),
+        })
+        .with_interval(config.metric_interval)
+        .build();
+        let provider = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(reader)
+            .build();
+        let metrics = NativeMetrics::new(&provider);
+
+        Ok(Self {
+            sender,
+            worker,
+            provider,
+            metrics,
+            counters,
+        })
+    }
+
+    /// Records unsampled native metrics and offers one logical fact to the
+    /// bounded private log queue. Queue saturation never blocks the caller.
+    pub fn record_invocation(&self, fact: InvocationFact) -> QueueDisposition {
+        self.submit(OwnedFact::logical(fact))
+    }
+
+    /// Records unsampled native metrics and offers one physical attempt fact.
+    pub fn record_attempt(&self, fact: AttemptFact<'_>) -> QueueDisposition {
+        self.submit(OwnedFact::attempt(fact))
+    }
+
+    fn submit(&self, fact: OwnedFact) -> QueueDisposition {
+        increment(&self.counters.submitted, 1);
+        self.metrics.record(&fact);
+        match self.sender.try_send(fact) {
+            Ok(()) => {
+                increment(&self.counters.queued, 1);
+                QueueDisposition::Accepted
+            }
+            Err(TrySendError::Full(_)) => {
+                increment(&self.counters.dropped_full, 1);
+                QueueDisposition::Full
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                increment(&self.counters.dropped_closed, 1);
+                QueueDisposition::Closed
+            }
+        }
+    }
+
+    /// Returns local queue/export result counters, not backend receipt counts.
+    pub fn stats(&self) -> PrivateOtelStats {
+        self.counters.snapshot()
+    }
+
+    /// Closes the log queue, drains accepted work, then shuts down metrics.
+    /// This is an explicit blocking lifecycle operation, not a request-path
+    /// operation; its duration depends on the caller's exporter timeouts.
+    pub fn shutdown(self) -> PrivateOtelShutdown {
+        let Self {
+            sender,
+            worker,
+            provider,
+            metrics,
+            counters,
+        } = self;
+        drop(sender);
+        let log_worker_ok = worker.join().unwrap_or(false);
+        let metric_shutdown_ok = provider.shutdown().is_ok();
+        drop(metrics);
+        PrivateOtelShutdown {
+            stats: counters.snapshot(),
+            log_worker_ok,
+            metric_shutdown_ok,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::invocation_facts::{CacheDisposition, Invocation, InvocationRole, ToolLabelRegistry};
+    use crate::{RequestCorrelationId, TransportMode};
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use std::sync::{Condvar, Mutex};
+
+    fn invocation() -> Invocation {
+        let context = InvocationContext::new(
+            RequestCorrelationId::parse("12345678-1234-4123-8123-123456789abc").unwrap(),
+            InvocationRole::Server,
+            TransportMode::Stdio,
+        );
+        Invocation::tool_call(context, &ToolLabelRegistry::default(), "unregistered-secret")
+    }
+
+    fn config() -> PrivateOtelConfig {
+        PrivateOtelConfig {
+            queue_capacity: 1,
+            metric_interval: Duration::from_secs(3600),
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeMetricState {
+        counts: Mutex<(u64, u64)>,
+        forbidden_labels: AtomicU64,
+    }
+
+    struct FakeMetrics(Arc<FakeMetricState>);
+
+    impl PushMetricExporter for FakeMetrics {
+        async fn export(&self, batch: &ResourceMetrics) -> OTelSdkResult {
+            let mut counts = self.0.counts.lock().unwrap();
+            for scope in batch.scope_metrics() {
+                for metric in scope.metrics() {
+                    if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
+                        for point in sum.data_points() {
+                            for attribute in point.attributes() {
+                                if !matches!(
+                                    attribute.key.as_str(),
+                                    "role" | "transport" | "operation" | "tool" | "outcome" | "cache"
+                                ) {
+                                    increment(&self.0.forbidden_labels, 1);
+                                }
+                            }
+                            match metric.name() {
+                                "mcp.toolkit.invocations" => counts.0 = point.value(),
+                                "mcp.toolkit.invocation.attempts" => counts.1 = point.value(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> Temporality {
+            Temporality::Cumulative
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeLogState {
+        entries: Mutex<Vec<String>>,
+        started: Mutex<bool>,
+        started_signal: Condvar,
+        released: Mutex<bool>,
+        release_signal: Condvar,
+    }
+
+    #[derive(Debug)]
+    struct FakeLogs {
+        state: Arc<FakeLogState>,
+        block: bool,
+        fail: bool,
+    }
+
+    impl LogExporter for FakeLogs {
+        async fn export(&self, records: LogBatch<'_>) -> OTelSdkResult {
+            if self.block {
+                *self.state.started.lock().unwrap() = true;
+                self.state.started_signal.notify_all();
+                let _released = self
+                    .state
+                    .release_signal
+                    .wait_while(self.state.released.lock().unwrap(), |ready| !*ready)
+                    .unwrap();
+            }
+            for (record, _) in records.iter() {
+                let attributes: Vec<_> = record.attributes_iter().collect();
+                self.state
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .push(format!("{attributes:?}"));
+            }
+            if self.fail {
+                Err(OTelSdkError::InternalFailure(
+                    "synthetic exporter details".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn native_metrics_are_independent_of_bounded_log_saturation() {
+        let log = Arc::new(FakeLogState::default());
+        let metrics = Arc::new(FakeMetricState::default());
+        let runtime = PrivateOtelRuntime::new(
+            "synthetic-service",
+            config(),
+            FakeLogs {
+                state: log.clone(),
+                block: true,
+                fail: false,
+            },
+            FakeMetrics(metrics.clone()),
+        )
+        .unwrap();
+
+        let invocation = invocation();
+        // First physical attempt occupies the single worker.
+        let accepted = runtime.record_attempt(
+            invocation
+                .start_attempt()
+                .unwrap()
+                .finish(InvocationOutcome::Success, Duration::from_millis(1)),
+        );
+        let (started, _) = log
+            .started_signal
+            .wait_timeout_while(
+                log.started.lock().unwrap(),
+                Duration::from_secs(10),
+                |ready| !*ready,
+            )
+            .unwrap();
+        let worker_started = *started;
+        drop(started);
+
+        // The second attempt fills the one-slot queue; the logical completion
+        // must be locally counted even if its private log is dropped.
+        let queued = runtime.record_attempt(
+            invocation
+                .start_attempt()
+                .unwrap()
+                .finish(InvocationOutcome::Success, Duration::from_millis(1)),
+        );
+        let full = runtime.record_invocation(invocation.finish(
+            InvocationOutcome::Success,
+            CacheDisposition::NotObserved,
+            Duration::from_millis(2),
+        ));
+        *log.released.lock().unwrap() = true;
+        log.release_signal.notify_all();
+        let report = runtime.shutdown();
+
+        assert!(worker_started);
+        assert_eq!(accepted, QueueDisposition::Accepted);
+        assert_eq!(queued, QueueDisposition::Accepted);
+        assert_eq!(full, QueueDisposition::Full);
+        assert!(report.log_worker_ok);
+        assert!(report.metric_shutdown_ok);
+        assert_eq!(report.stats.submitted, 3);
+        assert_eq!(report.stats.queued, 2);
+        assert_eq!(report.stats.dropped_full, 1);
+        assert_eq!(report.stats.logs_export_ok, 2);
+        assert_eq!(report.stats.logs_export_error, 0);
+        assert_eq!(*metrics.counts.lock().unwrap(), (1, 2));
+        assert_eq!(metrics.forbidden_labels.load(Ordering::Relaxed), 0);
+        let entries = log.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|row| row.contains("_OTHER")));
+        assert!(entries.iter().all(|row| !row.contains("unregistered-secret")));
+        assert!(entries.iter().all(|row| !row.contains("cache")));
+        assert!(entries.iter().any(|row| row.contains(":attempt:1")));
+        assert!(entries.iter().any(|row| row.contains(":attempt:2")));
+    }
+
+    #[test]
+    fn exporter_failure_is_counted_separately_from_local_admission() {
+        let log = Arc::new(FakeLogState::default());
+        let metrics = Arc::new(FakeMetricState::default());
+        let runtime = PrivateOtelRuntime::new(
+            "synthetic-service",
+            config(),
+            FakeLogs {
+                state: log.clone(),
+                block: false,
+                fail: true,
+            },
+            FakeMetrics(metrics.clone()),
+        )
+        .unwrap();
+        let queued = runtime.record_invocation(invocation().finish(
+            InvocationOutcome::Denied,
+            CacheDisposition::NotObserved,
+            Duration::ZERO,
+        ));
+        let report = runtime.shutdown();
+        assert_eq!(queued, QueueDisposition::Accepted);
+        assert_eq!(report.stats.queued, 1);
+        assert_eq!(report.stats.logs_export_ok, 0);
+        assert_eq!(report.stats.logs_export_error, 1);
+        let entries = log.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].contains(":logical"));
+        assert!(entries[0].contains("denied"));
+        assert!(entries[0].contains("cache"));
+        assert!(!entries[0].contains("unregistered-secret"));
+        assert_eq!(*metrics.counts.lock().unwrap(), (1, 0));
+    }
+}
