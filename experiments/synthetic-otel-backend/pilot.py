@@ -3,6 +3,7 @@
 import base64
 from collections import Counter
 import json
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -26,8 +27,8 @@ AUTH = "Basic " + base64.b64encode(f"{EMAIL}:{PASSWORD}".encode()).decode()
 NETWORK = "synthetic-otel-pilot"
 BACKEND = "synthetic-openobserve"
 COLLECTOR = "synthetic-otel-collector"
-BASE = "http://127.0.0.1:15080"
-OTLP = "http://127.0.0.1:14318"
+BASE = ""
+OTLP = ""
 HERE = Path(__file__).resolve().parent
 START_US = time.time_ns() // 1000 - 60_000_000
 METRIC_LABELS = ("role", "transport", "operation", "tool_label", "outcome")
@@ -62,21 +63,35 @@ def require(value, message):
         raise AssertionError(message)
 
 
-def pinned_image(tag):
-    docker("pull", "--platform", "linux/amd64", tag)
-    refs = json.loads(docker("image", "inspect", "--format", "{{json .RepoDigests}}", tag))
-    require(bool(refs), "registry digest missing")
-    repo = tag.rsplit(":", 1)[0]
-    matches = [r for r in refs if r.startswith(repo + "@sha256:")]
-    require(len(matches) == 1, f"ambiguous image digest for {repo}")
-    digest = matches[0]
+def pinned_image(digest):
     require(bool(re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", digest)), "bad image digest")
-    print(f"Resolved image: {tag} = {digest}", flush=True)
+    docker("pull", "--platform", "linux/amd64", digest)
+    refs = json.loads(docker("image", "inspect", "--format", "{{json .RepoDigests}}", digest))
+    require(digest in refs, "registry digest mismatch")
+    print(f"Verified immutable image: {digest}", flush=True)
     return digest
 
 
+def internal_address(name, port):
+    require(docker("network", "inspect", "--format", "{{.Internal}}", NETWORK) == "true",
+            "network not internal")
+    networks = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", name))
+    require(set(networks) == {NETWORK}, "unexpected container network")
+    published = json.loads(docker("inspect", "--format", "{{json .NetworkSettings.Ports}}", name))
+    require(not any((published or {}).values()), "published container port")
+    addr = ipaddress.IPv4Address(networks[NETWORK]["IPAddress"])
+    configs = json.loads(docker("network", "inspect", "--format", "{{json .IPAM.Config}}", NETWORK))
+    require(any(addr in ipaddress.ip_network(c["Subnet"]) for c in configs if c.get("Subnet")),
+            "address outside isolated network")
+    require(any(addr in ipaddress.ip_network(cidr) for cidr in
+                ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")), "address not private")
+    print(f"{name}: internal bridge only; no published ports; private host-reachable address verified",
+          flush=True)
+    return f"http://{addr}:{port}"
+
+
 def req(url, method="GET", data=None, auth=True, timeout=10):
-    require(url.startswith(BASE + "/") or url.startswith(OTLP + "/"), "non-loopback destination")
+    require(url.startswith(BASE + "/") or url.startswith(OTLP + "/"), "non-pilot destination")
     headers = {"Content-Type": "application/json"}
     if auth and url.startswith(BASE + "/"):
         headers["Authorization"] = AUTH
@@ -220,25 +235,28 @@ def schema(stream, kind):
 
 
 def main():
-    # Fetch the official stable release tags, resolve actual immutable registry
-    # digests, and execute only those digests. No private registry credentials.
-    oo = pinned_image("openobserve/openobserve:v1.3.0")
-    collector = pinned_image("ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.167.0")
+    global BASE, OTLP
+    # Publisher registry digests resolved from the exact stable releases and
+    # verified in the prior native pull. No private registry credentials.
+    oo = pinned_image("openobserve/openobserve@sha256:8a7a4e2ea1b7e5ca8b38291e16921ac6c141c2f7370ce45b00e0eb8225c048b9")
+    collector = pinned_image("ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0")
     docker("network", "create", "--internal", NETWORK)
     require(docker("network", "inspect", "--format", "{{.Internal}}", NETWORK) == "true", "network not internal")
     env = dict(os.environ, ZO_ROOT_USER_EMAIL=EMAIL, ZO_ROOT_USER_PASSWORD=PASSWORD)
     docker("run", "-d", "--name", BACKEND, "--network", NETWORK, "--network-alias", "openobserve",
-           "--cpus", "2", "--memory", "3g", "-p", "127.0.0.1:15080:5080",
+           "--cpus", "2", "--memory", "3g",
            "-e", "ZO_ROOT_USER_EMAIL", "-e", "ZO_ROOT_USER_PASSWORD", "-e", "ZO_LOCAL_MODE=true",
            "-e", "ZO_DATA_DIR=/data", "-e", "ZO_TELEMETRY=false", "-e", "ZO_MMDB_DISABLE_DOWNLOAD=true",
            "-e", "ZO_USAGE_REPORTING_ENABLED=false", "-e", "ZO_RESULT_CACHE_ENABLED=false",
            oo, env=env)
+    BASE = internal_address(BACKEND, 5080)
     wait_until(lambda: req(BASE + "/healthz", auth=False)[0] == 200, "backend health")
     e = dict(os.environ, PILOT_OTLP_AUTH=AUTH)
     docker("run", "-d", "--name", COLLECTOR, "--network", NETWORK,
-           "--cpus", "1", "--memory", "512m", "-p", "127.0.0.1:14318:4318",
+           "--cpus", "1", "--memory", "512m",
            "-e", "PILOT_OTLP_AUTH", "-v", f"{HERE / 'collector.yaml'}:/etc/otelcol-contrib/config.yaml:ro",
            collector, env=e)
+    OTLP = internal_address(COLLECTOR, 4318)
     # Empty OTLP request establishes readiness without creating a data record.
     wait_until(lambda: req(OTLP + "/v1/logs", "POST", {"resourceLogs": []}, auth=False)[0] == 200,
                "collector health")

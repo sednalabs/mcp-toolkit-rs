@@ -3,11 +3,15 @@
 This experiment runs synthetic fictional tool facts only on a public hosted
 runner. No real tool payload, user identities, device identifiers, repository
 credentials, or existing telemetry endpoint is read. It creates a temporary
-internal Docker network and loopback-only published ports; the backend's
+internal Docker network with no published ports; the host verifies the exact
+private bridge address and network membership before connecting. The backend's
 telemetry and MMDB downloads are disabled. The root password is generated in
 process and passed by environment variable, not saved to source or printed.
 Only public release image pulls require internet. Containers execute by
-the actual registry digest resolved from the official release tag.
+the actual immutable registry digests resolved from the official release tags:
+
+- OpenObserve: `openobserve/openobserve@sha256:8a7a4e2ea1b7e5ca8b38291e16921ac6c141c2f7370ce45b00e0eb8225c048b9`
+- Collector: `ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0`
 
 Pinned release selection: OpenTelemetry Collector Contrib
 [v0.167.0](https://github.com/open-telemetry/opentelemetry-collector-releases/releases/tag/v0.167.0)
