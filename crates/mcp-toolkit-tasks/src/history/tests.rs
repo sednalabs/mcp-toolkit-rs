@@ -330,3 +330,93 @@ fn higher_revision_keeps_first_terminal_age_and_can_replace_active_state() {
     let partitions = history.partitions.lock().expect("history lock");
     assert_eq!(partitions[principal.as_str()][0].terminal_at, original_age);
 }
+
+#[tokio::test]
+async fn concurrent_records_publish_in_authorized_readback_order() {
+    let authority = std::sync::Arc::new(test_authority());
+    let principal = TaskPrincipal::new("race-owner").expect("principal");
+    let task = authority
+        .spawn_for_principal(principal.clone(), TaskOptions::default(), |_ctx| {
+            Box::pin(async { std::future::pending().await })
+        })
+        .expect("task");
+    let task_id = task.task_id;
+    let history = std::sync::Arc::new(OperationHistory::new(HistoryLimits {
+        max_entries: 1,
+        max_terminal_age: Duration::from_secs(3600),
+    }));
+    let (captured_tx, captured_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    let first = {
+        let history = history.clone();
+        let authority = authority.clone();
+        let principal = principal.clone();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            history.record_with_readback(&principal, || {
+                let snapshot = authority.get_task_for_principal(&principal, &task_id)?;
+                assert_eq!(snapshot.task.status(), rmcp::model::TaskStatus::Working);
+                captured_tx.send(snapshot.revision).expect("capture signal");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release first readback");
+                Ok(snapshot)
+            })
+        })
+    };
+    let old_revision = captured_rx.await.expect("captured working snapshot");
+    assert!(matches!(
+        history.record_gate.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+    assert!(history.get(&principal, &task_id).expect("read").is_none());
+    authority
+        .cancel_task_for_principal(&principal, &task_id)
+        .expect("cancel");
+    let terminal_snapshot = authority
+        .wait(
+            &principal,
+            &task_id,
+            None,
+            Duration::from_secs(2),
+            crate::TaskWaitCondition::Terminal,
+        )
+        .await
+        .expect("terminal wait")
+        .expect("terminal snapshot");
+    assert!(terminal_snapshot.revision > old_revision);
+
+    let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+    let second = {
+        let history = history.clone();
+        let authority = authority.clone();
+        let principal = principal.clone();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            attempted_tx.send(()).expect("second attempt");
+            history.record_with_readback(&principal, || {
+                // The earlier authorized read must have published before this
+                // readback is admitted, even though RMCP is already terminal.
+                let previous = history
+                    .get(&principal, &task_id)
+                    .expect("read history")
+                    .expect("first publication");
+                assert_eq!(previous.state, OperationState::Working);
+                assert_eq!(previous.revision, old_revision);
+                authority.get_task_for_principal(&principal, &task_id)
+            })
+        })
+    };
+    attempted_rx.await.expect("second attempted");
+    release_tx.send(()).expect("release");
+    let earlier = first.await.expect("first join").expect("first record");
+    let later = second.await.expect("second join").expect("second record");
+    assert_eq!(earlier.revision, old_revision);
+    assert_eq!(later.state, OperationState::Cancelled);
+    assert!(later.revision > earlier.revision);
+    assert_eq!(
+        history.get(&principal, &task_id).expect("final history"),
+        Some(later)
+    );
+}

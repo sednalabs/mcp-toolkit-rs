@@ -136,13 +136,25 @@ impl OperationHistory {
         principal: &TaskPrincipal,
         task_id: &str,
     ) -> Result<OperationSummary, HistoryError> {
+        self.record_with_readback(principal, || {
+            authority.get_task_for_principal(principal, task_id)
+        })
+    }
+
+    // Production readback is the principal-authorized native getter. Keeping
+    // the private readback boundary explicit also permits controlled race tests.
+    fn record_with_readback(
+        &self,
+        principal: &TaskPrincipal,
+        readback: impl FnOnce() -> Result<crate::AuthorizedTaskSnapshot, TaskAuthorityError>,
+    ) -> Result<OperationSummary, HistoryError> {
         // Do not let a delayed read publish after a newer record has been
         // stored or evicted. Keep the partitions lock free during readback.
         let _record = self
             .record_gate
             .lock()
             .map_err(|_| HistoryError::StateUnavailable)?;
-        let snapshot = authority.get_task_for_principal(principal, task_id)?;
+        let snapshot = readback()?;
         let task = snapshot.task;
         let state = match task.status() {
             rmcp::model::TaskStatus::Working => OperationState::Working,
