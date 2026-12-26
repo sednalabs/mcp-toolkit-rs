@@ -146,6 +146,12 @@ def ready(cid, maddr):
     except AssertionError:
         state = docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", cid)
         print(f"Collector readiness diagnostic: {state}; last={last}", flush=True)
+        # docker logs writes Collector startup errors to stderr. Only inspect
+        # the already validated owned container ID, redact and bound the result.
+        out = subprocess.run(["docker", "logs", "--tail", "12", cid],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, timeout=20)
+        print(pilot.safe(out.stdout)[-2000:], flush=True)
         raise
 
 
@@ -346,7 +352,9 @@ def main():
     # the normal queue is reconciled. Small logical limit, never fill host disk.
     docker("stop","--time","3",cid)
     tiny=config.replace("queue_size: 134217728","queue_size: 8192",1).replace(
-        "num_consumers: 2","num_consumers: 1",1).replace("max_elapsed_time: 30m","max_elapsed_time: 4s",1).replace(
+        "num_consumers: 2","num_consumers: 1",1).replace(
+        "max_interval: 30s","max_interval: 2s",1).replace(
+        "max_elapsed_time: 30m","max_elapsed_time: 4s",1).replace(
         "timeout: 5s\n    sending_queue:","timeout: 1s\n    sending_queue:",1)
     cid2,maddr2,_q=start_collector(pilot.COLLECTOR+"-overflow",tiny,queue,tls_dir,ip2,collector_image)
     ready(cid2, maddr2)
