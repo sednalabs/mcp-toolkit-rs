@@ -355,7 +355,9 @@ impl Transport {
                 match build_client(ca, identity, limits) {
                     Ok(client) => {
                         if init_tx.send(Ok(())).is_ok() {
-                            while let Ok(job) = receiver.recv() {
+                            loop {
+                                let received = receiver.recv();
+                                let Ok(job) = received else { break };
                                 let result = match job.payload {
                                     Some(payload) => send_once(
                                         &client,
