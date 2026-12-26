@@ -598,7 +598,10 @@ mod tests {
             (InvocationOutcome::Success, CacheDisposition::Hit),
             (InvocationOutcome::Denied, CacheDisposition::NotObserved),
             (InvocationOutcome::Cancelled, CacheDisposition::NotObserved),
-            (InvocationOutcome::InputRequired, CacheDisposition::NotObserved),
+            (
+                InvocationOutcome::InputRequired,
+                CacheDisposition::NotObserved,
+            ),
             (InvocationOutcome::Accepted, CacheDisposition::NotObserved),
             (InvocationOutcome::ToolError, CacheDisposition::Miss),
         ] {
@@ -716,15 +719,13 @@ mod tests {
         });
         let keys = capture.0.into_inner().unwrap();
         assert_eq!(
-            keys
-                .iter()
+            keys.iter()
                 .filter(|key| key.name() == "mcp_invocations_total")
                 .count(),
             33
         );
         assert_eq!(
-            keys
-                .iter()
+            keys.iter()
                 .filter(|key| key.name() == "mcp_invocation_attempts_total")
                 .count(),
             2
