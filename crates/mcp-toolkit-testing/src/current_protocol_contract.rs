@@ -144,10 +144,7 @@ impl CurrentDiscoveryContract {
             );
         }
         assert!(
-            result
-                .get("ttlMs")
-                .and_then(nonnegative_ttl_ms)
-                .is_some(),
+            result.get("ttlMs").and_then(nonnegative_ttl_ms).is_some(),
             "discovery must contain nonnegative numeric ttlMs"
         );
         assert!(
