@@ -837,7 +837,7 @@ mod native_tls {
     #[test]
     fn ambient_config_and_proxy_in_isolated_child() {
         for key in AMBIENT_KEYS {
-            let mut child = Command::new(std::env::current_exe().unwrap());
+            let mut child = Command::new("/proc/self/exe");
             for name in AMBIENT_KEYS {
                 child.env_remove(name);
             }
@@ -860,7 +860,7 @@ mod native_tls {
             Url::parse(&format!("https://{}", proxy.local_addr().unwrap())).unwrap();
         proxy_url.set_scheme("http").unwrap();
         let addr = proxy_url.as_str();
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        let mut child = Command::new("/proc/self/exe");
         for name in AMBIENT_KEYS {
             child.env_remove(name);
         }
