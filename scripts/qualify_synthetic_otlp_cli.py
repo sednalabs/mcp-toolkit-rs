@@ -71,6 +71,8 @@ class Fixture(http.server.ThreadingHTTPServer):
         # Python >=3.10 uses a secure server minimum with no fixed maximum.
         # An explicit CA prevents implicit default trust for this fixture.
         tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=str(ca))
+        # Secure minimum only; the same fixture negotiates both supported versions.
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2  # DevSkim: ignore DS440001 - reviewed minimum, no maximum
         tls.load_cert_chain(root / "server.pem", root / "server.key")
         tls.verify_mode = ssl.CERT_REQUIRED
         self.socket = tls.wrap_socket(self.socket, server_side=True)
@@ -185,23 +187,31 @@ def main():
             config.write_text(json.dumps(values), encoding="utf8")
             config.chmod(0o600)
 
-            # Malformed length is rejected before any synthetic fact receipt.
-            client_tls = ssl.create_default_context(cafile=str(ca))
-            client_tls.load_cert_chain(str(identity))
-            invalid_length = http.client.HTTPSConnection(
-                "127.0.0.1", server.server_port, context=client_tls, timeout=5
-            )
-            try:
-                invalid_length.request(
-                    "POST", "/v1/logs", body=b"{}",
-                    headers={"Content-Length": "invalid", "Content-Type": "application/x-protobuf"},
+            # Each client-only fixture forces one supported version. The
+            # server retains its minimum-only policy and requires mTLS.
+            for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):  # DevSkim: ignore DS440001 - intentional two-version fixture
+                client_tls = ssl.create_default_context(cafile=str(ca))
+                client_tls.minimum_version = version
+                client_tls.maximum_version = version
+                client_tls.load_cert_chain(str(identity))
+                invalid_length = http.client.HTTPSConnection(
+                    "127.0.0.1", server.server_port, context=client_tls, timeout=5
                 )
-                response = invalid_length.getresponse()
-                assert response.status == 400
-                response.read()
-            finally:
-                invalid_length.close()
-            assert server.receipts == []
+                try:
+                    invalid_length.connect()
+                    assert invalid_length.sock is not None
+                    assert invalid_length.sock.version() == version.name.replace("_", ".")
+                    invalid_length.request(
+                        "POST", "/v1/logs", body=b"{}",
+                        headers={"Content-Length": "invalid", "Content-Type": "application/x-protobuf"},
+                    )
+                    response = invalid_length.getresponse()
+                    assert response.status == 400
+                    response.read()
+                finally:
+                    invalid_length.close()
+                assert server.receipts == []
+                print(f"Synthetic mTLS {version.name} negotiation and malformed length rejection PASS.")
 
             off = cli(binary, "off", "000000000001", 4)
             assert off["local_success"] and off["local_stats"] is None
