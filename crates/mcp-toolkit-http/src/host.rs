@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn legacy_host_preserves_string_ports_and_empty_deny() {
         let mut headers = HeaderMap::new();
-        let allowed: HashSet<String> = ["example.com".into(), "::1".into()];
+        let allowed: HashSet<String> = ["example.com".into(), "::1".into()].into();
         for (raw, port, expected_url) in [
             ("EXAMPLE.com:00080", "00080", "http://example.com:00080"),
             ("example.com:65535", "65535", "http://example.com:65535"),
@@ -560,7 +560,8 @@ mod tests {
             "example.com".into(),
             "::1".into(),
             "user@example.com".into(),
-        ];
+        ]
+        .into();
         assert_eq!(
             validate_host_header(&headers, &allowed),
             Err(HostValidationError::MissingHost)
@@ -630,7 +631,7 @@ mod tests {
                 Err(err) => Err(err),
             }
         }
-        let allowed: HashSet<String> = ["example.com".into()];
+        let allowed: HashSet<String> = ["example.com".into()].into();
         let mut headers = HeaderMap::new();
         let good: http::Uri = "https://example.com:443/mcp".parse().expect("URI");
         assert_eq!(consumer_guard(&headers, &good, &allowed), Ok(()));
