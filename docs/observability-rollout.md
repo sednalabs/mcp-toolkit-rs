@@ -83,7 +83,7 @@ v1 contract and this exporter does not map them.
 1. Enable `guarded-otlp` (which includes `otel-export`) only for a service
    with an explicit admission decision. Construct the exporters and runtime
    off the request path. The generic API selects no destination or credentials.
-2. Supply `GuardedOtlpExporters::new` an approved HTTPS origin, one dedicated
+2. Supply `GuardedOtlpExporters::new` with an approved HTTPS origin, one dedicated
    trust certificate in PEM, caller-owned combined client certificate/key PEM,
    `GuardedOtlpLimits` (connect/total timeouts and request/response byte caps),
    and SDK cumulative or delta temporality. Hand its `logs` and `metrics` to
@@ -107,7 +107,7 @@ v1 contract and this exporter does not map them.
    local log-admission outcome, not an inferred backend loss. Metrics may
    count facts whose logs dropped; do not combine the two count families
    as separate invocations.
-5. At quiescent service shutdown consume the runtime with `shutdown()`
+5. At quiescent service shutdown, consume the runtime with `shutdown()`
    (blocking lifecycle operation, not a request-path operation). It drains
    accepted log work and returns final local counters, worker and metric
    shutdown status. Choose the deployment stop budget from actual queue depth,
@@ -145,7 +145,7 @@ observation, receiver rejection and recovery. Start with local fake exporters
 and prove lifecycle and exact label/count controls; then run the fictional
 fixture on the exact qualified build.
 
-Compare matched paced off/on/outage/recovery calls, with independently chosen
+Compare matched paced off/on/outage/recovery calls with independently chosen
 fictional identifiers and the same cadence. Off mode has no exporter setup;
 null local counters do not mean remotely observed zeros. Keep the separate
 burst pressure observation out of non-overload overhead comparisons. Review
@@ -347,9 +347,9 @@ After deploying a migrated server, verify:
 `Legacy tracing OTel init error on startup`
 
 - Confirm the legacy `otel-export` tracing path is explicitly intended.
-- That existing API may load `OTEL_EXPORTER_OTLP_ENDPOINT` from the environment
-  and uses its supported gRPC trace protocol; it is not the guarded private
-  invocation path.
+- That existing API uses its supported gRPC trace protocol and may load
+  `OTEL_EXPORTER_OTLP_ENDPOINT` from the environment; it is not the guarded
+  private invocation path.
 
 `Guarded private invocation exporter initialization or export error`
 
