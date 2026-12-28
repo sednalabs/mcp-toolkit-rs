@@ -566,8 +566,10 @@ mod native_tls {
         assert_eq!(report.stats.logs_export_error, 0);
         assert!(report.stats.metric_export_ok > 0);
         let reqs = server.requests.lock().unwrap();
-        assert_eq!(reqs.iter().filter(|r| r.path == "/v1/logs").count(), 2);
+        let log_request_count = reqs.iter().filter(|r| r.path == "/v1/logs").count();
+        assert!((1..=2).contains(&log_request_count));
         assert!(reqs.iter().any(|r| r.path == "/v1/metrics"));
+        let mut exported_log_records = 0;
         for r in reqs.iter() {
             assert!(r.headers.iter().all(|(k, _)| matches!(
                 k.as_str(),
@@ -579,6 +581,12 @@ mod native_tls {
                 .any(|(k, v)| k == "content-type" && v == PROTOBUF_CONTENT));
             if r.path == "/v1/logs" {
                 let proto = ExportLogsServiceRequest::decode(r.body.as_slice()).unwrap();
+                exported_log_records += proto
+                    .resource_logs
+                    .iter()
+                    .flat_map(|resource| &resource.scope_logs)
+                    .map(|scope| scope.log_records.len())
+                    .sum::<usize>();
                 assert!(!format!("{proto:?}").contains("unregistered-fixture-canary"));
                 assert!(format!("{proto:?}").contains("synthetic-fixture"));
                 assert!(format!("{proto:?}").contains("_OTHER"));
@@ -588,6 +596,7 @@ mod native_tls {
                 assert!(!format!("{proto:?}").contains("unregistered-fixture-canary"));
             }
         }
+        assert_eq!(exported_log_records, 2);
     }
 
     #[test]

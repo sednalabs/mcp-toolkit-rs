@@ -106,9 +106,10 @@ v1 contract and this exporter does not map them.
    global exporter configuration. It is neither trace export nor a general
    HTTP client. The encoded byte limit bounds the wire body, not the original
    SDK model. Size the source-side batch/cardinality separately.
-4. Bound both queues: the sink has 1–4096 pending log facts plus at most one
-   worker-held record; each guarded signal has one queued job plus one
-   in-flight job. The sink uses non-waiting `try_send` for log admission.
+4. Bound both queues: the sink has 1–4096 queued log facts plus at most one
+   worker-held batch of `min(queue_capacity, 64)` facts; each guarded signal
+   has one queued job plus one in-flight job. The sink uses non-waiting
+   `try_send` for log admission.
    `QueueDisposition::{Accepted, Full, Closed}` and `stats()` distinguish
    submitted, queued, dropped-full/closed and exporter results. A drop is a
    local log-admission outcome, not an inferred backend loss. Metrics may

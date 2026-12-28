@@ -52,22 +52,25 @@ This module does not deduplicate or persist the facts.
 
 The logical/attempt fact is consumed and copied to a closed owned snapshot.
 Native SDK metrics are recorded locally. One background log worker drains a
-bounded queue (1–4096 pending records plus at most one worker-held record);
-submission uses `try_send`, reporting accepted/full/closed without waiting for
-the exporter. The worker calls the SDK simple log processor with the
-caller-supplied exporter. Queue-full/dropped, queue admission, exporter result
-and metric export result counters are separately exposed through a local
-health snapshot. SDK-visible exporter errors are replaced with a fixed
-message by the wrapper; caller-owned exporters remain responsible for their
-own internal diagnostics.
+bounded queue (1–4096 pending records) and immediately coalesces up to 64
+available records into one exporter call. A worker-held batch is also bounded,
+so at most `queue_capacity + min(queue_capacity, 64)` records are resident.
+Submission uses `try_send`, reporting accepted/full/closed without waiting for
+the exporter. Record admission and native metrics remain independent of log
+export. Queue-full/dropped, queue admission, per-record exporter result and
+metric export result counters are separately exposed through a local health
+snapshot. Caller-owned exporters remain responsible for their own internal
+diagnostics.
 
 A queue acceptance is not a durable receipt. Exporter success is not proof of
 backend observation, absence of partial rejection, or exactly-once ingestion.
 A live snapshot can transiently race with another producer/worker; quiescent
-shutdown drains accepted work and reports final local counts, worker and
-metric shutdown status. Explicit shutdown blocks, with time depending on
-caller-owned exporter timeouts and queue depth; invoke at lifecycle teardown,
-not on a request path. Dropping the runtime closes its sender but is not a
+shutdown drains accepted work in bounded batches and reports final local
+counts, worker and metric shutdown status. With a caller exporter that honors
+finite per-call deadlines, shutdown work is bounded by the accepted record
+limit and exporter deadline (at queue capacity 64, at most two log export
+calls plus exporter shutdown). Invoke it at lifecycle teardown, not on a
+request path. Dropping the runtime closes its sender but is not a
 verified flush. No disk spool, retries beyond caller exporter behavior, or
 crash recovery is claimed. Exact accounting additionally requires bounded
 authenticated backend acknowledgment and separate receipt reconciliation.
@@ -81,7 +84,7 @@ qualification after retargeting. No production endpoint is used by the native
 tests: fake SDK exporters check
 actual aggregate numeric counts despite private queue saturation, closed
 attribute keys and unknown-label redaction, event ordinal, exporter failure
-separated from acceptance, and explicit shutdown.
+separated from acceptance, bounded burst coalescing, and explicit drain.
 
 ## Primary API basis
 

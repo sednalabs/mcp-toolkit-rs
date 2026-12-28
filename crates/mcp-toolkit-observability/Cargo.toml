@@ -24,6 +24,7 @@ metrics-facade = ["dep:metrics"]
 otel-export = [
   "dep:opentelemetry",
   "dep:opentelemetry_sdk",
+  "dep:tokio",
   "dep:opentelemetry-otlp",
   "dep:tracing-opentelemetry",
 ]
@@ -43,6 +44,7 @@ opentelemetry-proto = { version = "=0.32.0", default-features = false, features 
 prost = { version = "=0.14.4", optional = true }
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "rustls"], optional = true }
 opentelemetry_sdk = { version = "0.32.1", optional = true, features = ["rt-tokio"] }
+tokio = { version = "1.49.0", optional = true, features = ["net", "rt", "time"] }
 regex = "1"
 serde_json = "1"
 time = { version = "0.3", features = ["formatting"] }
