@@ -53,7 +53,7 @@ jobs:
 
       - name: Install Node.js
         # actions/setup-node v6
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '22'
           package-manager-cache: false
@@ -122,7 +122,7 @@ jobs:
       - name: Upload synthetic scenario evidence
         if: always()
         # actions/upload-artifact v7
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: official-mcp-wire-smoke
           path: ${{ runner.temp }}/mcp-wire-smoke/
