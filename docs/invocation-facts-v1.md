@@ -37,6 +37,12 @@ subsystem, or automatic server middleware are introduced. The existing
   nor added to the legacy metrics as if those count independent calls.
   Registry/operation/role/transport/outcome/cache are the only new dimensions.
   No correlations, attempt ordinals, arbitrary strings, or identity labels.
+* Completed logical and physical facts may carry one closed
+  `InvocationFailureReason` and an optional validated downstream
+  `HttpFailureStatus` (400–599). The private OTLP log uses `failure_reason` and
+  `failure_http_status`; these fields are omitted when no failure is attached
+  and never become metric dimensions. Failure reasons are bounded categories,
+  not a place for provider messages or other request-specific detail.
 * `DescriptorObservation` accepts measured numeric counts by canonical, wire,
   or model-presented stage; the owner decides appropriate scope. These stages
   can overlap, and bytes are not provider-reported tokens. No estimate or

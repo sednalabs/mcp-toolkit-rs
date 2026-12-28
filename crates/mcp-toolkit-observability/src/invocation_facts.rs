@@ -180,6 +180,79 @@ pub enum InvocationOutcome {
     Accepted,
 }
 
+/// Closed, bounded explanation for a failed invocation or physical attempt.
+///
+/// These values are safe for private log classification and are never metric
+/// dimensions. Callers must not encode details in the reason.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum InvocationFailureReason {
+    CurrentOwnerRequired,
+    ProjectForbidden,
+    InsufficientPrivilege,
+    Unauthenticated,
+    PermissionDenied,
+    InvalidArguments,
+    ClaimRejected,
+    Throttled,
+    DependencyUnavailable,
+    InternalError,
+    Unknown,
+}
+
+impl InvocationFailureReason {
+    /// Returns a stable, bounded log label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CurrentOwnerRequired => "current_owner_required",
+            Self::ProjectForbidden => "project_forbidden",
+            Self::InsufficientPrivilege => "insufficient_privilege",
+            Self::Unauthenticated => "unauthenticated",
+            Self::PermissionDenied => "permission_denied",
+            Self::InvalidArguments => "invalid_arguments",
+            Self::ClaimRejected => "claim_rejected",
+            Self::Throttled => "throttled",
+            Self::DependencyUnavailable => "dependency_unavailable",
+            Self::InternalError => "internal_error",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A validated downstream HTTP failure code in the inclusive 400–599 range.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct HttpFailureStatus(u16);
+
+/// Rejects HTTP codes outside the failure range accepted by invocation logs.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct InvalidHttpFailureStatus;
+
+impl fmt::Display for InvalidHttpFailureStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HTTP failure status must be between 400 and 599")
+    }
+}
+
+impl std::error::Error for InvalidHttpFailureStatus {}
+
+impl HttpFailureStatus {
+    /// Validates a downstream status before it can enter a fact.
+    ///
+    /// # Errors
+    /// Returns `InvalidHttpFailureStatus` unless `status` is in 400..=599.
+    pub const fn new(status: u16) -> Result<Self, InvalidHttpFailureStatus> {
+        if status >= 400 && status <= 599 {
+            Ok(Self(status))
+        } else {
+            Err(InvalidHttpFailureStatus)
+        }
+    }
+
+    /// Returns the validated downstream HTTP status code.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
 impl InvocationOutcome {
     /// Stable bounded outcome label.
     pub const fn as_str(self) -> &'static str {
@@ -335,6 +408,7 @@ impl Invocation {
             outcome,
             cache,
             duration,
+            failure: None,
         }
     }
 }
@@ -354,6 +428,7 @@ impl<'a> InvocationAttempt<'a> {
             ordinal: self.ordinal,
             outcome,
             duration,
+            failure: None,
         }
     }
 }
@@ -368,9 +443,47 @@ pub struct InvocationFact {
     outcome: InvocationOutcome,
     cache: CacheDisposition,
     duration: Duration,
+    failure: Option<(InvocationFailureReason, Option<HttpFailureStatus>)>,
 }
 
 impl InvocationFact {
+    /// Adds a failure classification and optional status to an unsuccessful outcome only.
+    ///
+    /// # Examples
+    /// ```
+    /// use std::time::Duration;
+    /// use mcp_toolkit_observability::invocation_facts::{
+    ///     CacheDisposition, HttpFailureStatus, Invocation, InvocationFailureReason,
+    ///     InvocationOperation, InvocationOutcome,
+    /// };
+    /// # use mcp_toolkit_observability::invocation_facts::{InvocationContext, InvocationRole};
+    /// # use mcp_toolkit_observability::{RequestCorrelationId, TransportMode};
+    /// # let context = InvocationContext::new(RequestCorrelationId::parse("12345678-1234-4123-8123-123456789abc").unwrap(), InvocationRole::Client, TransportMode::StreamableHttp);
+    /// let fact = Invocation::operation(context, InvocationOperation::Other)
+    ///     .finish(InvocationOutcome::DependencyError, CacheDisposition::NotObserved, Duration::ZERO)
+    ///     .with_failure(InvocationFailureReason::DependencyUnavailable, Some(HttpFailureStatus::new(503).unwrap()));
+    /// assert_eq!(fact.outcome(), InvocationOutcome::DependencyError);
+    /// ```
+    pub fn with_failure(
+        mut self,
+        reason: InvocationFailureReason,
+        http_status: Option<HttpFailureStatus>,
+    ) -> Self {
+        if !matches!(
+            self.outcome,
+            InvocationOutcome::Success
+                | InvocationOutcome::Accepted
+                | InvocationOutcome::InputRequired
+        ) {
+            self.failure = Some((reason, http_status));
+        }
+        self
+    }
+
+    /// Returns the optional closed failure classification and downstream status.
+    pub const fn failure(&self) -> Option<(InvocationFailureReason, Option<HttpFailureStatus>)> {
+        self.failure
+    }
     /// Returns the correlation and role context.
     pub fn context(&self) -> &InvocationContext {
         &self.context
@@ -443,9 +556,31 @@ pub struct AttemptFact<'a> {
     ordinal: u32,
     outcome: InvocationOutcome,
     duration: Duration,
+    failure: Option<(InvocationFailureReason, Option<HttpFailureStatus>)>,
 }
 
 impl AttemptFact<'_> {
+    /// Adds a failure classification and optional status to an unsuccessful outcome only.
+    pub fn with_failure(
+        mut self,
+        reason: InvocationFailureReason,
+        http_status: Option<HttpFailureStatus>,
+    ) -> Self {
+        if !matches!(
+            self.outcome,
+            InvocationOutcome::Success
+                | InvocationOutcome::Accepted
+                | InvocationOutcome::InputRequired
+        ) {
+            self.failure = Some((reason, http_status));
+        }
+        self
+    }
+
+    /// Returns the optional closed failure classification and downstream status.
+    pub const fn failure(&self) -> Option<(InvocationFailureReason, Option<HttpFailureStatus>)> {
+        self.failure
+    }
     /// Returns the parent invocation context.
     pub fn context(&self) -> &InvocationContext {
         &self.invocation.context
@@ -565,6 +700,29 @@ mod tests {
             ToolLabelRegistry::new((0..=MAX_REGISTERED_TOOL_LABELS).map(|i| format!("tool{i}"))),
             Err(ToolLabelRegistryError::Capacity)
         ));
+    }
+
+    #[test]
+    fn failure_vocabulary_and_http_status_are_closed_and_bounded() {
+        let reasons = [
+            InvocationFailureReason::CurrentOwnerRequired,
+            InvocationFailureReason::ProjectForbidden,
+            InvocationFailureReason::InsufficientPrivilege,
+            InvocationFailureReason::Unauthenticated,
+            InvocationFailureReason::PermissionDenied,
+            InvocationFailureReason::InvalidArguments,
+            InvocationFailureReason::ClaimRejected,
+            InvocationFailureReason::Throttled,
+            InvocationFailureReason::DependencyUnavailable,
+            InvocationFailureReason::InternalError,
+            InvocationFailureReason::Unknown,
+        ];
+        assert_eq!(reasons[0].as_str(), "current_owner_required");
+        assert_eq!(reasons[10].as_str(), "unknown");
+        assert!(HttpFailureStatus::new(399).is_err());
+        assert_eq!(HttpFailureStatus::new(400).unwrap().get(), 400);
+        assert_eq!(HttpFailureStatus::new(599).unwrap().get(), 599);
+        assert!(HttpFailureStatus::new(600).is_err());
     }
 
     #[test]

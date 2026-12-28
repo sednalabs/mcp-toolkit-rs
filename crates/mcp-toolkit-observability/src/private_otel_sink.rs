@@ -179,6 +179,8 @@ struct OwnedFact {
     operation: &'static str,
     tool: String,
     outcome: &'static str,
+    failure_reason: Option<&'static str>,
+    failure_http_status: Option<i64>,
     duration: Duration,
     observed_at: SystemTime,
     kind: Kind,
@@ -190,6 +192,10 @@ impl OwnedFact {
         operation: InvocationOperation,
         tool: &RegisteredToolLabel,
         outcome: InvocationOutcome,
+        failure: Option<(
+            crate::invocation_facts::InvocationFailureReason,
+            Option<crate::invocation_facts::HttpFailureStatus>,
+        )>,
         duration: Duration,
         kind: Kind,
     ) -> Self {
@@ -201,6 +207,10 @@ impl OwnedFact {
             operation: operation.as_str(),
             tool: tool.as_str().to_owned(),
             outcome: outcome.as_str(),
+            failure_reason: failure.map(|(reason, _)| reason.as_str()),
+            failure_http_status: failure
+                .and_then(|(_, status)| status)
+                .map(|status| i64::from(status.get())),
             duration,
             observed_at: SystemTime::now(),
             kind,
@@ -213,6 +223,7 @@ impl OwnedFact {
             fact.operation(),
             fact.tool(),
             fact.outcome(),
+            fact.failure(),
             fact.duration(),
             Kind::Logical {
                 cache: fact.cache().as_str(),
@@ -227,6 +238,7 @@ impl OwnedFact {
             fact.operation(),
             fact.tool(),
             fact.outcome(),
+            fact.failure(),
             fact.duration(),
             Kind::Attempt {
                 ordinal: fact.ordinal(),
@@ -265,6 +277,12 @@ impl OwnedFact {
         record.add_attribute("operation", self.operation);
         record.add_attribute("tool", self.tool);
         record.add_attribute("outcome", self.outcome);
+        if let Some(reason) = self.failure_reason {
+            record.add_attribute("failure_reason", reason);
+        }
+        if let Some(status) = self.failure_http_status {
+            record.add_attribute("failure_http_status", status);
+        }
         // Fractional milliseconds retain sub-ms duration; never wall-clock subtraction.
         record.add_attribute("duration_ms", self.duration.as_secs_f64() * 1000.0);
         record
@@ -574,7 +592,8 @@ impl PrivateOtelRuntime {
 mod tests {
     use super::*;
     use crate::invocation_facts::{
-        CacheDisposition, Invocation, InvocationRole, ToolLabelRegistry,
+        CacheDisposition, HttpFailureStatus, Invocation, InvocationFailureReason, InvocationRole,
+        ToolLabelRegistry,
     };
     use crate::{RequestCorrelationId, TransportMode};
     use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
@@ -598,6 +617,81 @@ mod tests {
             queue_capacity: 1,
             metric_interval: Duration::from_secs(3600),
         }
+    }
+
+    #[test]
+    fn exports_closed_failure_fields_only_on_private_log_records() {
+        let log = Arc::new(FakeLogState::default());
+        let metrics = Arc::new(FakeMetricState::default());
+        let runtime = PrivateOtelRuntime::new(
+            "synthetic-service",
+            PrivateOtelConfig {
+                queue_capacity: 4,
+                ..config()
+            },
+            FakeLogs {
+                state: log.clone(),
+                block: false,
+                fail: false,
+            },
+            FakeMetrics(metrics.clone()),
+        )
+        .unwrap();
+
+        let failed = invocation()
+            .finish(
+                InvocationOutcome::DependencyError,
+                CacheDisposition::NotObserved,
+                Duration::ZERO,
+            )
+            .with_failure(
+                InvocationFailureReason::Unknown,
+                Some(HttpFailureStatus::new(599).unwrap()),
+            );
+        assert_eq!(
+            runtime.record_invocation(failed),
+            QueueDisposition::Accepted
+        );
+
+        let attempt = invocation();
+        let failed_attempt = attempt
+            .start_attempt()
+            .unwrap()
+            .finish(InvocationOutcome::Denied, Duration::ZERO)
+            .with_failure(
+                InvocationFailureReason::CurrentOwnerRequired,
+                Some(HttpFailureStatus::new(400).unwrap()),
+            );
+        assert_eq!(
+            runtime.record_attempt(failed_attempt),
+            QueueDisposition::Accepted
+        );
+        assert_eq!(
+            runtime.record_invocation(
+                attempt
+                    .finish(
+                        InvocationOutcome::Success,
+                        CacheDisposition::Miss,
+                        Duration::ZERO,
+                    )
+                    .with_failure(InvocationFailureReason::Unknown, None)
+            ),
+            QueueDisposition::Accepted
+        );
+
+        let report = runtime.shutdown();
+        assert!(report.log_worker_ok);
+        let entries = log.entries.lock().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].contains("failure_reason"));
+        assert!(entries[0].contains("unknown"));
+        assert!(entries[0].contains("failure_http_status"));
+        assert!(entries[0].contains("599"));
+        assert!(entries[1].contains("current_owner_required"));
+        assert!(entries[1].contains("400"));
+        assert!(!entries[2].contains("failure_reason"));
+        assert!(!entries[2].contains("failure_http_status"));
+        assert_eq!(metrics.forbidden_labels.load(Ordering::Relaxed), 0);
     }
 
     #[derive(Default)]
