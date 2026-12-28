@@ -316,7 +316,18 @@ impl OwnedFact {
     }
 }
 
+/// Controls the dimensions of duration histograms only. Counters and private
+/// log records retain their original outcome and cache information.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurationLabels {
+    /// Keep the same dimensions as the corresponding counter.
+    Detailed,
+    /// Aggregate durations by role, transport, operation and registered tool.
+    PerTool,
+}
+
 struct NativeMetrics {
+    duration_labels: DurationLabels,
     logical_count: Counter<u64>,
     logical_duration: Histogram<f64>,
     attempt_count: Counter<u64>,
@@ -324,9 +335,10 @@ struct NativeMetrics {
 }
 
 impl NativeMetrics {
-    fn new(provider: &SdkMeterProvider) -> Self {
+    fn new(provider: &SdkMeterProvider, duration_labels: DurationLabels) -> Self {
         let meter = provider.meter(METRIC_SCOPE);
         Self {
+            duration_labels,
             logical_count: meter.u64_counter("mcp.toolkit.invocations").build(),
             logical_duration: meter
                 .f64_histogram("mcp.toolkit.invocation.duration")
@@ -343,18 +355,21 @@ impl NativeMetrics {
     fn record(&self, fact: &OwnedFact) {
         // Do not inherit an ambient trace/baggage context into metric exemplars.
         let _context = Context::new().attach();
-        let attributes = fact.metric_attributes();
-        let seconds = fact.duration.as_secs_f64();
-        match fact.kind {
-            Kind::Logical { .. } => {
-                self.logical_count.add(1, &attributes);
-                self.logical_duration.record(seconds, &attributes);
-            }
-            Kind::Attempt { .. } => {
-                self.attempt_count.add(1, &attributes);
-                self.attempt_duration.record(seconds, &attributes);
-            }
+        let mut attributes = fact.metric_attributes();
+        let (count, duration) = match fact.kind {
+            Kind::Logical { .. } => (&self.logical_count, &self.logical_duration),
+            Kind::Attempt { .. } => (&self.attempt_count, &self.attempt_duration),
+        };
+        count.add(1, &attributes);
+        if self.duration_labels == DurationLabels::PerTool {
+            attributes.retain(|attr| {
+                matches!(
+                    attr.key.as_str(),
+                    "role" | "transport" | "operation" | "tool"
+                )
+            });
         }
+        duration.record(fact.duration.as_secs_f64(), &attributes);
     }
 }
 
@@ -387,6 +402,34 @@ impl PrivateOtelRuntime {
         config: PrivateOtelConfig,
         log_exporter: L,
         metric_exporter: M,
+    ) -> Result<Self, PrivateOtelInitError>
+    where
+        L: LogExporter + 'static,
+        M: PushMetricExporter,
+    {
+        Self::new_with_duration_labels(
+            service_name,
+            config,
+            log_exporter,
+            metric_exporter,
+            DurationLabels::Detailed,
+        )
+    }
+
+    /// Starts the private sink with an explicit latency aggregation policy.
+    ///
+    /// Use [`DurationLabels::PerTool`] when outcome and cache breakdowns on
+    /// counters suffice and the full histogram matrix exceeds the wire budget.
+    /// Apply the same service and exporter trust requirements as [`Self::new`].
+    ///
+    /// # Errors
+    /// Returns a closed configuration/startup error without exporter details.
+    pub fn new_with_duration_labels<L, M>(
+        service_name: &str,
+        config: PrivateOtelConfig,
+        log_exporter: L,
+        metric_exporter: M,
+        duration_labels: DurationLabels,
     ) -> Result<Self, PrivateOtelInitError>
     where
         L: LogExporter + 'static,
@@ -437,7 +480,7 @@ impl PrivateOtelRuntime {
             .with_resource(resource)
             .with_reader(reader)
             .build();
-        let metrics = NativeMetrics::new(&provider);
+        let metrics = NativeMetrics::new(&provider, duration_labels);
 
         Ok(Self {
             sender,
@@ -540,6 +583,8 @@ mod tests {
     struct FakeMetricState {
         counts: Mutex<(u64, u64)>,
         forbidden_labels: AtomicU64,
+        durations: Mutex<Vec<(u64, Vec<String>)>>,
+        counter_points: AtomicU64,
     }
 
     struct FakeMetrics(Arc<FakeMetricState>);
@@ -547,10 +592,25 @@ mod tests {
     impl PushMetricExporter for FakeMetrics {
         async fn export(&self, batch: &ResourceMetrics) -> OTelSdkResult {
             let mut counts = self.0.counts.lock().unwrap();
+            *counts = (0, 0);
+            let mut durations = self.0.durations.lock().unwrap();
+            durations.clear();
+            self.0.counter_points.store(0, Ordering::Relaxed);
             for scope in batch.scope_metrics() {
                 for metric in scope.metrics() {
+                    if let AggregatedMetrics::F64(MetricData::Histogram(series)) = metric.data() {
+                        for point in series.data_points() {
+                            let mut keys = point
+                                .attributes()
+                                .map(|attr| attr.key.as_str().to_owned())
+                                .collect::<Vec<_>>();
+                            keys.sort_unstable();
+                            durations.push((point.count(), keys));
+                        }
+                    }
                     if let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() {
                         for point in sum.data_points() {
+                            increment(&self.0.counter_points, 1);
                             for attribute in point.attributes() {
                                 if !matches!(
                                     attribute.key.as_str(),
@@ -565,8 +625,8 @@ mod tests {
                                 }
                             }
                             match metric.name() {
-                                "mcp.toolkit.invocations" => counts.0 = point.value(),
-                                "mcp.toolkit.invocation.attempts" => counts.1 = point.value(),
+                                "mcp.toolkit.invocations" => counts.0 += point.value(),
+                                "mcp.toolkit.invocation.attempts" => counts.1 += point.value(),
                                 _ => {}
                             }
                         }
@@ -630,6 +690,48 @@ mod tests {
                 ))
             } else {
                 Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn per_tool_latency_keeps_all_samples_and_detailed_outcome_counts() {
+        for policy in [DurationLabels::Detailed, DurationLabels::PerTool] {
+            let metrics = Arc::new(FakeMetricState::default());
+            let runtime = PrivateOtelRuntime::new_with_duration_labels(
+                "synthetic-service",
+                config(),
+                FakeLogs {
+                    state: Arc::default(),
+                    block: false,
+                    fail: false,
+                },
+                FakeMetrics(metrics.clone()),
+                policy,
+            )
+            .unwrap();
+            for (outcome, cache) in [
+                (InvocationOutcome::Success, CacheDisposition::Miss),
+                (InvocationOutcome::Success, CacheDisposition::Hit),
+                (InvocationOutcome::ToolError, CacheDisposition::Miss),
+            ] {
+                let call = invocation();
+                let duration = Duration::from_millis(20);
+                runtime.record_attempt(call.start_attempt().unwrap().finish(outcome, duration));
+                runtime.record_invocation(call.finish(outcome, cache, duration));
+            }
+            assert!(runtime.shutdown().metric_shutdown_ok);
+            assert_eq!(*metrics.counts.lock().unwrap(), (3, 3));
+            assert_eq!(metrics.counter_points.load(Ordering::Relaxed), 5);
+            let points = metrics.durations.lock().unwrap();
+            assert_eq!(points.iter().map(|p| p.0).sum::<u64>(), 6);
+            if policy == DurationLabels::PerTool {
+                let keys = ["operation", "role", "tool", "transport"]
+                    .map(String::from)
+                    .to_vec();
+                assert_eq!(*points, [(3, keys.clone()), (3, keys)]);
+            } else {
+                assert_eq!(points.len(), 5);
             }
         }
     }

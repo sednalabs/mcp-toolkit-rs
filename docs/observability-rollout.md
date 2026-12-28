@@ -73,7 +73,14 @@ facade-only deployment enable `metrics-facade` and consume the fact with
 both. The runtime records native metrics for submitted facts even if log
 admission fails. Metric attributes are closed role, transport, operation,
 registered/fallback tool, outcome and (for logical facts) cache labels; there
-are no request, parent or event IDs or identity labels. SDK cardinality and
+are no request, parent or event IDs or identity labels. For large tool
+catalogues, `PrivateOtelRuntime::new_with_duration_labels` with
+`DurationLabels::PerTool` keeps those detailed counters and event records
+while aggregating latency by role, transport, operation and tool. Each
+invocation and each attempt still contributes one duration measurement to
+its respective histogram. The default constructor keeps detailed histogram
+labels. Compare distribution counts as well as the encoded request size for
+the selected dimensions before enabling a receiver. SDK cardinality and
 overflow policy still applies; verify exact counts and actual encoded batch
 size under the intended roster. Numeric descriptor observations are a separate
 v1 contract and this exporter does not map them.
