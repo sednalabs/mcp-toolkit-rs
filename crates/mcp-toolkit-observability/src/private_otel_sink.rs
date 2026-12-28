@@ -6,16 +6,16 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::metrics::{Counter, Histogram, MeterProvider};
-use opentelemetry::{Context, KeyValue};
+use opentelemetry::{Context, InstrumentationScope, KeyValue};
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
-use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLoggerProvider};
+use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLogRecord, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
@@ -27,13 +27,16 @@ use crate::invocation_facts::{
 };
 
 const MAX_QUEUE_CAPACITY: usize = 4096;
+const MAX_LOG_BATCH_SIZE: usize = 64;
+const LOG_EXPORT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const METRIC_SCOPE: &str = "mcp-toolkit.invocation-facts";
 const LOG_EVENT: &str = "mcp_toolkit_invocation_fact_v1";
 
 /// Bounded configuration for the caller-owned native SDK providers.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct PrivateOtelConfig {
-    /// Maximum pending log facts (in addition to one worker-held fact).
+    /// Maximum facts waiting in the queue. The worker also holds at most one
+    /// coalesced batch of `min(queue_capacity, 64)` facts while exporting it.
     pub queue_capacity: usize,
     /// Metric SDK collection interval.
     pub metric_interval: Duration,
@@ -124,43 +127,9 @@ pub struct PrivateOtelShutdown {
     pub metric_shutdown_ok: bool,
 }
 
-struct CountedLogs<E> {
-    inner: E,
-    counters: Arc<Counters>,
-}
-
-impl<E> fmt::Debug for CountedLogs<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("CountedLogs(<caller-owned exporter>)")
-    }
-}
-
 // Never put an exporter error's arbitrary message into SDK processor logs.
 fn closed_export_error() -> OTelSdkError {
     OTelSdkError::InternalFailure("private telemetry exporter failed".into())
-}
-
-impl<E: LogExporter> LogExporter for CountedLogs<E> {
-    async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
-        let n = u64::try_from(batch.iter().count()).unwrap_or(u64::MAX);
-        if self.inner.export(batch).await.is_ok() {
-            increment(&self.counters.logs_export_ok, n);
-            Ok(())
-        } else {
-            increment(&self.counters.logs_export_error, n);
-            Err(closed_export_error())
-        }
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner
-            .shutdown_with_timeout(timeout)
-            .map_err(|_| closed_export_error())
-    }
-
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
-    }
 }
 
 struct CountedMetrics<E> {
@@ -265,7 +234,7 @@ impl OwnedFact {
         )
     }
 
-    fn emit(self, logger: &impl Logger) {
+    fn into_record<L: Logger>(self, logger: &L) -> L::LogRecord {
         let mut record = logger.create_log_record();
         record.set_event_name(LOG_EVENT);
         record.set_timestamp(self.observed_at);
@@ -298,7 +267,7 @@ impl OwnedFact {
         record.add_attribute("outcome", self.outcome);
         // Fractional milliseconds retain sub-ms duration; never wall-clock subtraction.
         record.add_attribute("duration_ms", self.duration.as_secs_f64() * 1000.0);
-        logger.emit(record);
+        record
     }
 
     fn metric_attributes(&self) -> Vec<KeyValue> {
@@ -332,6 +301,35 @@ struct NativeMetrics {
     logical_duration: Histogram<f64>,
     attempt_count: Counter<u64>,
     attempt_duration: Histogram<f64>,
+}
+
+fn export_log_batch<E: LogExporter>(
+    exporter: &E,
+    runtime: &tokio::runtime::Runtime,
+    logger: &impl Logger<LogRecord = SdkLogRecord>,
+    scope: &InstrumentationScope,
+    facts: Vec<OwnedFact>,
+    counters: &Counters,
+) -> bool {
+    let records = facts
+        .into_iter()
+        .map(|fact| fact.into_record(logger))
+        .collect::<Vec<_>>();
+    let batch_data = records
+        .iter()
+        .map(|record| (record, scope))
+        .collect::<Vec<_>>();
+    let count = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    if runtime
+        .block_on(exporter.export(LogBatch::new(&batch_data)))
+        .is_ok()
+    {
+        increment(&counters.logs_export_ok, count);
+        true
+    } else {
+        increment(&counters.logs_export_error, count);
+        false
+    }
 }
 
 impl NativeMetrics {
@@ -427,7 +425,7 @@ impl PrivateOtelRuntime {
     pub fn new_with_duration_labels<L, M>(
         service_name: &str,
         config: PrivateOtelConfig,
-        log_exporter: L,
+        mut log_exporter: L,
         metric_exporter: M,
         duration_labels: DurationLabels,
     ) -> Result<Self, PrivateOtelInitError>
@@ -451,22 +449,45 @@ impl PrivateOtelRuntime {
             .with_service_name(service_name.to_owned())
             .build();
         let counters = Arc::new(Counters::default());
+        log_exporter.set_resource(&resource);
         let logger_provider = SdkLoggerProvider::builder()
             .with_resource(resource.clone())
-            .with_simple_exporter(CountedLogs {
-                inner: log_exporter,
-                counters: counters.clone(),
-            })
             .build();
         let (sender, receiver) = mpsc::sync_channel::<OwnedFact>(config.queue_capacity);
+        let batch_size = config.queue_capacity.min(MAX_LOG_BATCH_SIZE);
+        let log_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| PrivateOtelInitError::WorkerUnavailable)?;
+        let worker_counters = counters.clone();
         let worker = thread::Builder::new()
             .name("mcp-private-otel-logs".to_owned())
             .spawn(move || {
                 let logger = logger_provider.logger(METRIC_SCOPE);
-                for fact in receiver {
-                    fact.emit(&logger);
+                let scope = InstrumentationScope::builder(METRIC_SCOPE).build();
+                let mut worker_ok = true;
+                while let Ok(first) = receiver.recv() {
+                    let mut batch = Vec::with_capacity(batch_size);
+                    batch.push(first);
+                    while batch.len() < batch_size {
+                        match receiver.try_recv() {
+                            Ok(fact) => batch.push(fact),
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    worker_ok &= export_log_batch(
+                        &log_exporter,
+                        &log_runtime,
+                        &logger,
+                        &scope,
+                        batch,
+                        &worker_counters,
+                    );
                 }
-                logger_provider.shutdown().is_ok()
+                let shutdown_ok = log_exporter
+                    .shutdown_with_timeout(LOG_EXPORT_SHUTDOWN_TIMEOUT)
+                    .is_ok();
+                worker_ok && shutdown_ok
             })
             .map_err(|_| PrivateOtelInitError::WorkerUnavailable)?;
 
@@ -652,6 +673,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeLogState {
         entries: Mutex<Vec<String>>,
+        batches: Mutex<Vec<usize>>,
         started: Mutex<bool>,
         started_signal: Condvar,
         released: Mutex<bool>,
@@ -667,6 +689,8 @@ mod tests {
 
     impl LogExporter for FakeLogs {
         async fn export(&self, records: LogBatch<'_>) -> OTelSdkResult {
+            let batch_size = records.iter().count();
+            self.state.batches.lock().unwrap().push(batch_size);
             if self.block {
                 *self.state.started.lock().unwrap() = true;
                 self.state.started_signal.notify_all();
@@ -813,36 +837,132 @@ mod tests {
     }
 
     #[test]
-    fn exporter_failure_is_counted_separately_from_local_admission() {
+    fn burst_is_coalesced_and_shutdown_drains_bounded_batches() {
         let log = Arc::new(FakeLogState::default());
         let metrics = Arc::new(FakeMetricState::default());
         let runtime = PrivateOtelRuntime::new(
             "synthetic-service",
-            config(),
+            PrivateOtelConfig {
+                queue_capacity: MAX_LOG_BATCH_SIZE,
+                metric_interval: Duration::from_secs(3600),
+            },
             FakeLogs {
                 state: log.clone(),
-                block: false,
+                block: true,
+                fail: false,
+            },
+            FakeMetrics(metrics.clone()),
+        )
+        .unwrap();
+
+        let first = invocation();
+        assert_eq!(
+            runtime.record_invocation(first.finish(
+                InvocationOutcome::Success,
+                CacheDisposition::Miss,
+                Duration::from_millis(1),
+            )),
+            QueueDisposition::Accepted
+        );
+        let (started, _) = log
+            .started_signal
+            .wait_timeout_while(
+                log.started.lock().unwrap(),
+                Duration::from_secs(10),
+                |ready| !*ready,
+            )
+            .unwrap();
+        assert!(*started);
+        drop(started);
+
+        for _ in 0..MAX_LOG_BATCH_SIZE {
+            let call = invocation();
+            assert_eq!(
+                runtime.record_invocation(call.finish(
+                    InvocationOutcome::Success,
+                    CacheDisposition::Miss,
+                    Duration::from_millis(1),
+                )),
+                QueueDisposition::Accepted
+            );
+        }
+        *log.released.lock().unwrap() = true;
+        log.release_signal.notify_all();
+        let report = runtime.shutdown();
+
+        assert!(report.log_worker_ok);
+        assert!(report.metric_shutdown_ok);
+        assert_eq!(report.stats.submitted, (MAX_LOG_BATCH_SIZE + 1) as u64);
+        assert_eq!(report.stats.queued, (MAX_LOG_BATCH_SIZE + 1) as u64);
+        assert_eq!(report.stats.logs_export_ok, (MAX_LOG_BATCH_SIZE + 1) as u64);
+        assert_eq!(*log.batches.lock().unwrap(), [1, MAX_LOG_BATCH_SIZE]);
+        assert_eq!(log.entries.lock().unwrap().len(), MAX_LOG_BATCH_SIZE + 1);
+        assert_eq!(
+            *metrics.counts.lock().unwrap(),
+            ((MAX_LOG_BATCH_SIZE + 1) as u64, 0)
+        );
+    }
+
+    #[test]
+    fn exporter_failure_is_counted_separately_from_local_admission() {
+        let log = Arc::new(FakeLogState::default());
+        let metrics = Arc::new(FakeMetricState::default());
+        let mut config = config();
+        config.queue_capacity = MAX_LOG_BATCH_SIZE;
+        let runtime = PrivateOtelRuntime::new(
+            "synthetic-service",
+            config,
+            FakeLogs {
+                state: log.clone(),
+                block: true,
                 fail: true,
             },
             FakeMetrics(metrics.clone()),
         )
         .unwrap();
-        let queued = runtime.record_invocation(invocation().finish(
-            InvocationOutcome::Denied,
-            CacheDisposition::NotObserved,
-            Duration::ZERO,
-        ));
+
+        assert_eq!(
+            runtime.record_invocation(invocation().finish(
+                InvocationOutcome::Denied,
+                CacheDisposition::NotObserved,
+                Duration::ZERO,
+            )),
+            QueueDisposition::Accepted
+        );
+        let (started, _) = log
+            .started_signal
+            .wait_timeout_while(
+                log.started.lock().unwrap(),
+                Duration::from_secs(10),
+                |ready| !*ready,
+            )
+            .unwrap();
+        assert!(*started);
+        drop(started);
+        for _ in 0..2 {
+            assert_eq!(
+                runtime.record_invocation(invocation().finish(
+                    InvocationOutcome::Denied,
+                    CacheDisposition::NotObserved,
+                    Duration::ZERO,
+                )),
+                QueueDisposition::Accepted
+            );
+        }
+        *log.released.lock().unwrap() = true;
+        log.release_signal.notify_all();
         let report = runtime.shutdown();
-        assert_eq!(queued, QueueDisposition::Accepted);
-        assert_eq!(report.stats.queued, 1);
+        assert!(!report.log_worker_ok);
+        assert_eq!(report.stats.queued, 3);
         assert_eq!(report.stats.logs_export_ok, 0);
-        assert_eq!(report.stats.logs_export_error, 1);
+        assert_eq!(report.stats.logs_export_error, 3);
         let entries = log.entries.lock().unwrap();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(*log.batches.lock().unwrap(), [1, 2]);
         assert!(entries[0].contains(":logical"));
         assert!(entries[0].contains("denied"));
         assert!(entries[0].contains("cache"));
         assert!(!entries[0].contains("unregistered-secret"));
-        assert_eq!(*metrics.counts.lock().unwrap(), (1, 0));
+        assert_eq!(*metrics.counts.lock().unwrap(), (3, 0));
     }
 }
