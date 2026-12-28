@@ -63,6 +63,8 @@ class Fixture(http.server.ThreadingHTTPServer):
     def __init__(self, root, ca):
         self.receipts = []
         self.fallback_receipts = []
+        self.log_record_receipts = []
+        self.fallback_log_record_receipts = []
         self.raw_fallback_leak = False
         self.rejected = False
         self.delay_logs_seconds = 0.0
@@ -80,6 +82,69 @@ class Fixture(http.server.ThreadingHTTPServer):
     def handle_error(self, request, client_address):
         # No raw request, endpoint or credential text in fixture output.
         self.receipts.append(("fixture_error", False))
+
+
+def _read_varint(data, offset):
+    value = 0
+    shift = 0
+    while offset < len(data) and shift < 70:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value, offset
+        shift += 7
+    raise ValueError("invalid protobuf varint")
+
+
+def _protobuf_fields(data):
+    offset = 0
+    while offset < len(data):
+        key, offset = _read_varint(data, offset)
+        number, wire = key >> 3, key & 7
+        if number == 0:
+            raise ValueError("invalid protobuf field number")
+        if wire == 0:
+            value, offset = _read_varint(data, offset)
+        elif wire == 1:
+            end = offset + 8
+            if end > len(data):
+                raise ValueError("truncated protobuf fixed64")
+            value, offset = data[offset:end], end
+        elif wire == 2:
+            size, offset = _read_varint(data, offset)
+            end = offset + size
+            if end > len(data):
+                raise ValueError("truncated protobuf field")
+            value, offset = data[offset:end], end
+        elif wire == 5:
+            end = offset + 4
+            if end > len(data):
+                raise ValueError("truncated protobuf fixed32")
+            value, offset = data[offset:end], end
+        else:
+            raise ValueError("unsupported protobuf wire type")
+        yield number, wire, value
+
+
+def log_record_count(data):
+    count = 0
+    for number, wire, resource in _protobuf_fields(data):
+        if number != 1 or wire != 2:
+            continue
+        for scope_number, scope_wire, scope in _protobuf_fields(resource):
+            if scope_number != 2 or scope_wire != 2:
+                continue
+            count += sum(
+                1
+                for record_number, record_wire, _ in _protobuf_fields(scope)
+                if record_number == 2 and record_wire == 2
+            )
+    return count
+
+
+def exported_records(receipts, rejected=False):
+    return sum(count for was_rejected, count in receipts if was_rejected is rejected)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -105,12 +170,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(body) != n:
             self.send_error(400)
             return
+        records = log_record_count(body) if self.path == "/v1/logs" else 0
         with self.server.lock:
             rejected = self.server.rejected
             delay = self.server.delay_logs_seconds if self.path == "/v1/logs" else 0.0
             self.server.receipts.append((self.path, rejected))
+            if self.path == "/v1/logs":
+                self.server.log_record_receipts.append((rejected, records))
             if b"_OTHER" in body:
                 self.server.fallback_receipts.append((self.path, rejected))
+                if self.path == "/v1/logs":
+                    self.server.fallback_log_record_receipts.append((rejected, records))
             if b"synthetic.unregistered" in body:
                 self.server.raw_fallback_leak = True
         if delay:
@@ -233,7 +303,8 @@ def main():
             assert stats["logs_export_error"] == stats["dropped_full"] == stats["dropped_closed"] == 0
             assert stats["metric_export_ok"] >= 1 and stats["metric_export_error"] == 0
             with server.lock:
-                assert server.receipts.count(("/v1/logs", False)) == 8
+                assert 1 <= server.receipts.count(("/v1/logs", False)) <= 8
+                assert exported_records(server.log_record_receipts) == stats["logs_export_ok"]
                 assert server.receipts.count(("/v1/metrics", False)) >= 1
                 assert all(path in ("/v1/logs", "/v1/metrics") and not rejected
                            for path, rejected in server.receipts)
@@ -244,11 +315,12 @@ def main():
             fallback_on = cli(binary, "on", "000000000005", 8, config, tool="_OTHER")
             assert fallback_on["local_success"] and fallback_on["local_stats"]["logs_export_ok"] == 16
             with server.lock:
-                assert server.fallback_receipts.count(("/v1/logs", False)) == 16
+                assert 1 <= server.fallback_receipts.count(("/v1/logs", False)) <= 16
+                assert exported_records(server.fallback_log_record_receipts) == 16
                 assert server.fallback_receipts.count(("/v1/metrics", False)) >= 1
                 assert not server.raw_fallback_leak
                 server.delay_logs_seconds = 0.8
-                before = server.receipts.count(("/v1/logs", False))
+                before = exported_records(server.log_record_receipts)
 
             # Separate rapid overload observation; deliberately slow the local
             # fictional receiver, keep the same queue capacity and preserve
@@ -265,8 +337,9 @@ def main():
             assert stats["queued"] + stats["dropped_full"] == 16
             assert stats["logs_export_error"] == 0
             with server.lock:
-                assert server.receipts.count(("/v1/logs", False)) - before == stats["queued"]
+                assert exported_records(server.log_record_receipts) - before == stats["queued"]
                 server.delay_logs_seconds = 0.0
+                before_rejected = exported_records(server.log_record_receipts, rejected=True)
                 server.rejected = True
 
             # A deliberately rejecting TLS receiver, not a durable backend outage.
@@ -276,16 +349,19 @@ def main():
             assert stats["logs_export_ok"] == 0 and stats["logs_export_error"] > 0
             assert stats["metric_export_ok"] == 0 and stats["metric_export_error"] > 0
             with server.lock:
+                rejected_delta = exported_records(server.log_record_receipts, rejected=True) - before_rejected
+                assert rejected_delta > 0
                 assert any(path == "/v1/logs" and rejected for path, rejected in server.receipts)
                 assert any(path == "/v1/metrics" and rejected for path, rejected in server.receipts)
                 assert not any(path == "fixture_error" for path, _ in server.receipts)
                 assert not server.raw_fallback_leak
                 server.rejected = False
-                before_recovery = server.receipts.count(("/v1/logs", False))
+                before_recovery = exported_records(server.log_record_receipts)
+            assert stats["logs_export_error"] == rejected_delta
             recovery = cli(binary, "on", "000000000008", 8, config, tool="_OTHER")
             assert recovery["local_success"] and recovery["local_stats"]["logs_export_ok"] == 16
             with server.lock:
-                assert server.receipts.count(("/v1/logs", False)) - before_recovery == 16
+                assert exported_records(server.log_record_receipts) - before_recovery == 16
             print("Synthetic CLI paced off/on/typed fallback, bounded burst drops, receiver rejection and recovery PASS; no durable receipt claim.")
         finally:
             server.shutdown()
