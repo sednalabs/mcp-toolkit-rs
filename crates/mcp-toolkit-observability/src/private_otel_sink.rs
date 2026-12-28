@@ -5,25 +5,25 @@
 //! header, global recorder, or credentials are selected by this module.
 
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TryRecvError, TrySendError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use opentelemetry::logs::{LogRecord, Logger, LoggerProvider, Severity};
 use opentelemetry::metrics::{Counter, Histogram, MeterProvider};
 use opentelemetry::{Context, InstrumentationScope, KeyValue};
-use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use opentelemetry_sdk::logs::{LogBatch, LogExporter, SdkLogRecord, SdkLoggerProvider};
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
+use opentelemetry_sdk::Resource;
 
 use crate::invocation_facts::{
-    AttemptFact, INVOCATION_FACT_VERSION, InvocationContext, InvocationFact, InvocationOperation,
-    InvocationOutcome, RegisteredToolLabel,
+    AttemptFact, InvocationContext, InvocationFact, InvocationOperation, InvocationOutcome,
+    RegisteredToolLabel, INVOCATION_FACT_VERSION,
 };
 
 const MAX_QUEUE_CAPACITY: usize = 4096;
@@ -922,11 +922,9 @@ mod tests {
         let entries = log.entries.lock().unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|row| row.contains("_OTHER")));
-        assert!(
-            entries
-                .iter()
-                .all(|row| !row.contains("unregistered-secret"))
-        );
+        assert!(entries
+            .iter()
+            .all(|row| !row.contains("unregistered-secret")));
         assert!(entries.iter().all(|row| !row.contains("cache")));
         assert!(entries.iter().any(|row| row.contains(":attempt:1")));
         assert!(entries.iter().any(|row| row.contains(":attempt:2")));
